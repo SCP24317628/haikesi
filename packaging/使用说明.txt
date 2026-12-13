@@ -1,20 +1,28 @@
-海克斯助手 · 纯净版  1.0.0  |  Windows x64 单文件版
+海克斯助手 · 纯净版  1.0.1  |  Windows x64
 
-下载
-https://github.com/SCP24317628/haikesi/releases/latest/download/Haikesi.exe
+首次使用
+推荐 Windows 11 24H2 x64 和微软雅黑字体。无需安装 Python、OBS 或直播客户端。安装程序和助手均未数字签名，请从项目发布页下载。
 
-第一次使用
-1. 下载 Haikesi.exe。启动时会将运行文件临时展开到 %TEMP%，该目录需有写入权限和足够空间。正常退出后自动清理临时文件。
-2. 双击 Haikesi.exe。建议选人前打开，无需安装 Python、OBS 或其他助手。
-3. 进入国服海克斯大乱斗，使用窗口化或无边框窗口。推荐 Windows 11 24H2 x64 和微软雅黑字体。程序未数字签名。
+安装版
+https://github.com/SCP24317628/haikesi/releases/latest/download/Haikesi-Setup.exe
+运行 Haikesi-Setup.exe，按提示安装到当前用户，无需管理员权限。默认程序目录为 %LOCALAPPDATA%\Programs\Haikesi\App。安装后可从开始菜单打开助手，也可在安装时选择创建桌面快捷方式。
+
+绿色版
+https://github.com/SCP24317628/haikesi/releases/download/v1.0.1/Haikesi-1.0.1-win-x64.zip
+完整解压到本机新文件夹，保留所有文件，双击 Haikesi.exe。安装版和绿色版任选一种。
 
 对局中
-候选框显示本英雄的评级和排名。红 S、金 A、绿 B、银 C，蓝框代表本轮首选。F7 查看英雄优选和加点。
+建议选人前打开助手。进入国服海克斯大乱斗，使用窗口化或无边框窗口。
+候选框显示本英雄的评级和排名。红 S、金 A、绿 B、银 C，蓝框代表本轮首选。按 F7 查看英雄优选和加点。
 按 P 打开商店查看推荐条。中途启动时，游戏原生配装列表可能要等下次加载才会刷新。
-更新数据单次等待上限为 30 秒。局内请求会排队，断网时可使用随包数据。
+
+数据更新、程序升级与卸载
+“更新数据”仅刷新腾讯 101 数据，单次等待上限为 30 秒。局内请求会排队，断网时可使用随包数据。
+升级程序需手动下载新版。先退出助手，安装版运行新安装程序，绿色版将新版 ZIP 完整解压到新目录。
+可在 Windows 的“设置 → 应用 → 已安装的应用”中卸载安装版。卸载保留用户数据。
 
 遇到问题
 确认游戏处于前台、助手未暂停识别，模式和英雄正确。Windows 拒绝无边框采集时可能出现黄边。
-设置与缓存优先保存在 %LOCALAPPDATA%\HaikesiPure，备用位置为程序旁的 user_data。升级时退出旧版，用新下载的 Haikesi.exe 替换原文件。
-数据来自腾讯 101。程序内置许可原文。第三方声明和许可见仓库中的 docs/THIRD_PARTY.md 和 docs/licenses。
+设置与缓存优先保存在 %LOCALAPPDATA%\HaikesiPure，备用位置为程序旁的 user_data。
+第三方声明和许可见仓库中的 docs/THIRD_PARTY.md 和 docs/licenses。
 使用说明与排查指南见 https://github.com/SCP24317628/haikesi

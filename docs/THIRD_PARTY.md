@@ -1,6 +1,8 @@
 # 第三方组件、模型与数据来源
 
-适用于 Windows x64 单文件版 1.0.0，核对日期为 2026-12-13。精确安装版本、依赖关系、许可原文路径与 SHA-256 见 [licenses/inventory.json](licenses/inventory.json)。该清单包含构建和测试环境中的包，不能据此认定每个包都已被 PyInstaller 装入运行包。以构建产物清单为准。
+适用于 Windows x64 安装版和绿色版 1.0.1，文档修订日期为 2026-12-14。精确安装版本、依赖关系、许可原文路径与 SHA-256 见 [licenses/inventory.json](licenses/inventory.json)。该清单包含构建和测试环境中的包，不能据此认定每个包都已被 PyInstaller 装入运行包。以构建产物清单为准。
+
+安装程序由 [Inno Setup](https://jrsoftware.org/isinfo.php) 6.7.3 制作，版权归 Jordan Russell 和 Martijn Laan 等作者所有。简体中文安装向导采用 [Inno Setup 的社区译文](https://github.com/jrsoftware/issrc/blob/is-6_7_4/Files/Languages/Unofficial/ChineseSimplified.isl)，原译文和作者信息保留在源码仓库的 `packaging/ChineseSimplified.isl`。本项目在安装脚本中单独定义产品说明。
 
 ## 1. 许可证原文与生成方式
 
@@ -10,7 +12,7 @@
 .\.venv\Scripts\python.exe scripts\collect_licenses.py
 ```
 
-收集器不会联网，不会自动认为缺失的许可已经满足。缺失项显示在 `missing_notices`。`supplemental/` 保存开发时从权利方/官方源码仓库补齐的文件，来源 URL 和文件哈希一并归档。单文件版内置第三方声明和完整许可原文，也可在仓库的 `docs/THIRD_PARTY.md` 和 `docs/licenses/` 查阅。
+收集器不会联网，不会自动认为缺失的许可已经满足。缺失项显示在 `missing_notices`。`supplemental/` 保存开发时从权利方/官方源码仓库补齐的文件，来源 URL 和文件哈希一并归档。安装版和绿色版附带第三方声明和完整许可原文，也可在仓库的 `docs/THIRD_PARTY.md` 和 `docs/licenses/` 查阅。
 
 ## 2. 主要运行组件
 
@@ -39,6 +41,8 @@
 
 版本表反映本次环境，后续重建若更改依赖必须重新锁定、测试并运行许可收集。完整列表及嵌入第三方声明以归档原文为准，不能用表中主许可证替代嵌套许可。
 
+安装包由 [Inno Setup 6](https://jrsoftware.org/isinfo.php) 生成。许可条款可在构建工具安装目录的 `LICENSE.TXT` 查阅。
+
 PyInstaller 6.22.3 属于构建工具，其 GPL 附有应用分发例外。原文 `COPYING.txt` 已保留。pytest、测试插件、打包钩子与构建辅助包在清单中标记为 build/test，不应为了许可收集而把它们全部作为应用运行模块加入。
 
 ## 3. Qt 与可替换动态库
@@ -50,9 +54,9 @@ PySide6/Shiboken6 的发行包 METADATA 明确提供 LGPL/GPL 许可选项，但
 - GEOS 对应源码见 [GEOS 3.14.1](https://github.com/libgeos/geos/tree/3.14.1)。
 - QtBase 通用许可及第三方归属归档位于 `licenses/supplemental/qtbase/`。逐文件来源与哈希位于 `qtbase-sources.json`。
 
-单文件版启动时将依赖临时展开到 `%TEMP%`，保留独立 Qt/PySide/Shiboken 与 GEOS 动态库，不做静态链接或加密封装。用户可以为调试这些 LGPL 组件的修改进行所需逆向工程，项目不对该用途增加限制。
+安装版和绿色版保留独立的 Qt/PySide/Shiboken 与 GEOS 动态库，不做静态链接或加密封装。用户可以为调试这些 LGPL 组件的修改进行所需逆向工程，项目不对该用途增加限制。
 
-若需替换动态库，可从 [GitHub 仓库](https://github.com/SCP24317628/haikesi) 获取项目源码、依赖锁及构建脚本。在构建环境安装与 x64 和 Python 3.13 ABI 兼容的修改版 PySide6、Shiboken6 或 Shapely 及其配套动态库，按需同步依赖锁，再运行 `scripts/build.ps1` 重新构建。请保留原程序副本，关闭助手后再进行替换。
+若需替换动态库，可从 [GitHub 仓库](https://github.com/SCP24317628/haikesi) 获取项目源码、依赖锁及构建脚本。在构建环境安装与 x64 和 Python 3.13 ABI 兼容的修改版 PySide6、Shiboken6 或 Shapely 及其配套动态库，按需同步依赖锁，再运行 `scripts/build.ps1 -Installer` 重新构建。请保留原程序副本，关闭助手后再进行替换。
 
 这些官方源码地址用于获取和重建第三方组件，不会由助手在运行时请求。若再次发布或修改二进制，应按所选择的许可随同提供所需源代码材料和声明，不可删除已归档的原文。
 

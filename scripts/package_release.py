@@ -109,7 +109,7 @@ def package(app: Path, output: Path, verification: Path | None = None):
     source_files = []
     scripts = {"build.ps1", "collect_licenses.py", "fetch_snapshot.py", "package_release.py",
                "shop_audit.py", "check_packaged_startup.py", "check_release_update.py",
-               "check_archive.py", "check_portable_matrix.py", "check_single_exe.py"}
+               "check_archive.py", "check_portable_matrix.py", "check_single_exe.py", "make_installer.ps1"}
     for folder in ("haikesi", "resources", "scripts", "tests", "packaging", "docs"):
         for path in (ROOT / folder).rglob("*"):
             if folder == "scripts" and path.name not in scripts:

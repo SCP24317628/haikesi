@@ -285,6 +285,16 @@ def main(argv=None) -> int:
         if not args.minimized:
             QMessageBox.information(None, "海克斯助手已运行", "已经有一个海克斯助手在运行，请从任务栏打开现有窗口。")
         return 0
+    # Let the installer request a clean exit instead of replacing loaded files.
+    # QLockFile still owns per-profile single-instance enforcement.
+    mutex = None
+    if sys.platform == "win32":
+        import ctypes
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel.CreateMutexW.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_wchar_p]
+        kernel.CreateMutexW.restype = ctypes.c_void_p
+        kernel.CloseHandle.argtypes = [ctypes.c_void_p]
+        mutex = kernel.CreateMutexW(None, False, "HaikesiPure.Running.37EB199D")
     try:
         resource_dir = resources()
         store = DataStore(resource_dir / "tencent", directory / "cache")
@@ -307,6 +317,8 @@ def main(argv=None) -> int:
             view.show()
         return app.exec()
     finally:
+        if mutex:
+            kernel.CloseHandle(mutex)
         lock.unlock()
 
 

@@ -2,6 +2,9 @@
 param(
     [string]$Python = '',
     [string]$OutputDirectory = '',
+    [switch]$Installer,
+    [string]$InnoCompiler = '',
+    [switch]$SingleFile,
     [switch]$ValidateOnly,
     [switch]$ResumeBuild
 )
@@ -92,15 +95,20 @@ print('Validated Python and all '+str(len(expected))+' locked dependencies')
     $result = Get-Content -LiteralPath $frozenReport -Raw | ConvertFrom-Json
     if (-not $result.passed -or -not $result.frozen) { throw 'Packaged self-test did not confirm a frozen offline run' }
     Invoke-PythonChecked -Arguments @('scripts\check_packaged_startup.py', '--exe', $executable, '--output', (Join-Path $evidence 'exe-normal-startup.json'))
-    $singleDir = Join-Path $outputRoot 'single'
-    Invoke-PythonChecked -Arguments @('-m', 'PyInstaller', '--noconfirm', '--clean', '--workpath', (Join-Path $outputRoot 'single-work'), '--distpath', $singleDir, 'packaging\Haikesi.spec', '--', '--single')
-    $singleExe = Join-Path $singleDir 'Haikesi.exe'
-    Invoke-PythonChecked -Arguments @('scripts\check_single_exe.py', '--exe', $singleExe, '--output', (Join-Path $evidence 'single-exe.json'))
+    if ($SingleFile) {
+        $singleDir = Join-Path $outputRoot 'single'
+        Invoke-PythonChecked -Arguments @('-m', 'PyInstaller', '--noconfirm', '--clean', '--workpath', (Join-Path $outputRoot 'single-work'), '--distpath', $singleDir, 'packaging\Haikesi.spec', '--', '--single')
+        $singleExe = Join-Path $singleDir 'Haikesi.exe'
+        Invoke-PythonChecked -Arguments @('scripts\check_single_exe.py', '--exe', $singleExe, '--output', (Join-Path $evidence 'single-exe.json'))
+        Write-Output "Standalone executable: $singleExe"
+    }
     Invoke-PythonChecked -Arguments @('scripts\package_release.py', '--app', $appDirectory, '--output', (Join-Path $outputRoot 'archives'), '--verification', $evidence)
     $portableZip = (Get-ChildItem -LiteralPath (Join-Path $outputRoot 'archives') -Filter '*-win-x64.zip' -File).FullName
     Invoke-PythonChecked -Arguments @('scripts\check_archive.py', '--archive', $portableZip, '--output', (Join-Path $evidence 'archive.json'))
     Invoke-PythonChecked -Arguments @('scripts\check_portable_matrix.py', '--archive', $portableZip, '--output', (Join-Path $evidence 'portable-matrix.json'))
-    Write-Output "Public download: $singleExe"
+    if ($Installer) {
+        & "$PSScriptRoot\make_installer.ps1" -BuildDirectory $outputRoot -InnoCompiler $InnoCompiler
+    }
     Write-Output "Delivery archives: $(Join-Path $outputRoot 'archives')"
     Write-Output "Validation evidence: $evidence"
 }
