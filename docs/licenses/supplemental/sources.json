@@ -1,0 +1,17 @@
+[
+  {
+    "file": "LGPL-3.0.txt",
+    "source_url": "https://www.gnu.org/licenses/lgpl-3.0.txt",
+    "sha256": "e3a994d82e644b03a792a930f574002658412f62407f5fee083f2555c5f23118"
+  },
+  {
+    "file": "FlatBuffers-LICENSE.txt",
+    "source_url": "https://raw.githubusercontent.com/google/flatbuffers/v25.12.19/LICENSE",
+    "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+  },
+  {
+    "file": "GPL-3.0.txt",
+    "source_url": "https://raw.githubusercontent.com/pyside/pyside-setup/v6.12.1/LICENSES/GPL-3.0-only.txt",
+    "sha256": "8ceb4b9ee5adedde47b31e975c1d90c73ad27b6b165a1dcd80c7c545eb65b903"
+  }
+]

@@ -1,0 +1,40 @@
+# Python 3.13.18 / Windows x64. Exact versions validated locally.
+# Install with uv pip sync --python .venv/Scripts/python.exe requirements.lock
+# opencv-python-headless intentionally replaces rapidocr default opencv-python.
+PySide6_Essentials==6.12.1
+PyYAML==6.0.4
+Pygments==2.21.0
+RapidFuzz==3.14.7
+altgraph==0.17.5
+certifi==2026.11.20
+charset-normalizer==3.5.3
+colorama==0.4.6
+colorlog==6.12.0
+flatbuffers==25.12.19
+idna==3.21
+iniconfig==2.3.1
+mss==10.2.0
+numpy==2.5.5
+omegaconf==2.4.0
+onnxruntime==1.32.0
+opencv-python-headless==5.1.0.95
+packaging==26.4
+pefile==2024.8.26
+pillow==13.0.0
+pluggy==1.7.0
+protobuf==7.36.2
+psutil==7.2.2
+pyclipper==1.4.0
+pyinstaller==6.22.3
+pyinstaller-hooks-contrib==2026.10
+pytest==9.2.0
+pywin32-ctypes==0.2.3
+rapidocr==3.10.0
+requests==2.34.2
+setuptools==84.2.1
+shapely==2.2.0
+shiboken6==6.12.1
+six==1.17.0
+tqdm==4.70.1
+urllib3==2.8.0
+windows-capture==2.0.1

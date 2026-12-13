@@ -1,0 +1,33 @@
+# Local runtime, diagnostics and packaging output
+/.venv/
+/user_data/
+/backups/
+/delivery/
+/docs/evidence/
+/build/
+/dist/
+/verification/
+/pytest-of-*/
+/one-*/
+/hks-*/
+__pycache__/
+.pytest_cache/
+*.py[cod]
+*.log
+*.lnk
+*.exe
+*.zip
+*.tmp
+*.bak
+.env
+.env.*
+.idea/
+.vscode/
+
+# Local development utilities outside the distributable build
+/scripts/capture-client-wgc.ps1
+/scripts/CaptureClientWgc.cs
+/scripts/diagnose_*.py
+/scripts/game-ui-test.ps1
+/scripts/print_client.py
+/scripts/window_probe.py

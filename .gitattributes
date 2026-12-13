@@ -1,0 +1,11 @@
+* text=auto
+# Snapshot, license and model hashes must survive a checkout on any platform.
+resources/** -text
+docs/licenses/** -text
+haikesi/vision/LICENSE-AramHex.txt -text
+haikesi/vision/NOTICE.md -text
+*.cmd text eol=crlf
+*.ps1 text eol=crlf
+*.ico binary
+*.img binary
+*.onnx binary
