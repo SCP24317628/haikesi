@@ -177,7 +177,7 @@ def evaluate_target(target: TargetEvidence, kind: str = "game", backend: str = "
     if not target.foreground:
         return status("TARGET_BACKGROUND", "游戏不在前台，采集和推荐浮层已暂停。")
     if not target.rect or target.rect[2] < 200 or target.rect[3] < 150:
-        return status("TARGET_GEOMETRY_UNAVAILABLE", "无法读取有效的游戏客户区，请恢复窗口化或无边框模式。", error=target.winerror)
+        return status("TARGET_GEOMETRY_UNAVAILABLE", "无法定位游戏窗口。请先切回游戏，若仍无推荐，可尝试无边框或窗口化模式。", error=target.winerror)
     if target.dpi_awareness is not None and target.dpi_awareness != 2:
         return status("CAPTURE_DPI_UNAWARE", "当前采集进程未启用按显示器 DPI 感知，无法确认物理像素坐标。请通过助手正式入口启动后重试。")
     if target.rect[2] * target.rect[3] > 100_000_000 or not fully_on_monitors(target.rect, target.monitors):

@@ -1,7 +1,7 @@
 海克斯助手 · 纯净版  1.0.1  |  Windows x64
 
 首次使用
-推荐 Windows 11 24H2 x64 和微软雅黑字体。无需安装 Python、OBS 或直播客户端。安装程序和助手均未数字签名，请从项目发布页下载。
+适用于国服《英雄联盟》海克斯大乱斗。推荐 Windows 11 64 位（x64）。程序已包含运行库、中文识别模型和离线数据，无需另装组件。安装程序和助手均未数字签名，请从项目发布页下载。
 
 安装版
 https://github.com/SCP24317628/haikesi/releases/latest/download/Haikesi-Setup.exe
@@ -12,7 +12,7 @@ https://github.com/SCP24317628/haikesi/releases/download/v1.0.1/Haikesi-1.0.1-wi
 完整解压到本机新文件夹，保留所有文件，双击 Haikesi.exe。安装版和绿色版任选一种。
 
 对局中
-建议选人前打开助手。进入国服海克斯大乱斗，使用窗口化或无边框窗口。
+建议在选人前打开助手，按平时的游戏设置进入海克斯大乱斗。助手会自动识别本局英雄。
 候选框显示本英雄的评级和排名。红 S、金 A、绿 B、银 C，蓝框代表本轮首选。按 F7 查看英雄优选和加点。
 按 P 打开商店查看推荐条。中途启动时，游戏原生配装列表可能要等下次加载才会刷新。
 
@@ -22,7 +22,8 @@ https://github.com/SCP24317628/haikesi/releases/download/v1.0.1/Haikesi-1.0.1-wi
 可在 Windows 的“设置 → 应用 → 已安装的应用”中卸载安装版。卸载保留用户数据。
 
 遇到问题
-确认游戏处于前台、助手未暂停识别，模式和英雄正确。Windows 拒绝无边框采集时可能出现黄边。
+若选强化时看不到推荐框，先确认游戏处于前台、助手未暂停识别，且本局英雄正确。如果全屏下仍看不到推荐框，再尝试切换为无边框或窗口化模式。
+窗口边缘的黄色提示由 Windows 的采集权限和其他采集程序共同影响。
 设置与缓存优先保存在 %LOCALAPPDATA%\HaikesiPure，备用位置为程序旁的 user_data。
 第三方声明和许可见仓库中的 docs/THIRD_PARTY.md 和 docs/licenses。
 使用说明与排查指南见 https://github.com/SCP24317628/haikesi

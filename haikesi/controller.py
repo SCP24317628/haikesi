@@ -271,7 +271,7 @@ class VisionLoop:
                         invalidate()
                         self.publish(self.events.hidden, ctx, None)
                         self.publish_capture_status(ctx, CaptureStatus("CAPTURE_EMPTY_FRAME", False,
-                                                    "Windows 返回了空白窗口画面，推荐已隐藏；请恢复窗口化或无边框后重试。", target))
+                                                    "当前游戏画面为空，已暂时隐藏推荐。若持续出现，可尝试切换为无边框或窗口化模式。", target))
                         self.stop.wait(.1)
                         continue
                     self.publish_capture_status(ctx, checked)
@@ -331,7 +331,7 @@ class VisionLoop:
                             "TARGET_CLOSED": "目标窗口捕获会话已结束，等待游戏窗口恢复。",
                             "TARGET_HIDDEN": "目标窗口已隐藏或最小化，窗口采集已停止。",
                             "TARGET_CHANGED": "目标窗口所属进程已改变，已停止采集并等待重新绑定。",
-                            "GEOMETRY_UNAVAILABLE": "无法读取游戏窗口坐标，请恢复窗口化或无边框模式。",
+                            "GEOMETRY_UNAVAILABLE": "无法定位游戏窗口。请先切回游戏，若仍无推荐，可尝试无边框或窗口化模式。",
                             "GEOMETRY_MISMATCH": "捕获尺寸与游戏客户区不一致，等待窗口稳定后重试。",
                             "STALE_FRAME": "窗口采集没有新的有效画面，旧推荐已隐藏。",
                             "EMPTY_SURFACE": "Windows 返回空白捕获表面，尚未获得游戏画面。",

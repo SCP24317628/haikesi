@@ -110,7 +110,7 @@ class SettingsDialog(QDialog):
         pick.clicked.connect(self.browse)
         row.addWidget(pick)
         form.addRow("游戏目录", row)
-        form.addRow(label(f"无边框 / 窗口化模式。对局期间暂停下载。\n本地状态：{settings.path.parent}", "muted", True))
+        form.addRow(label(f"对局期间暂停数据下载，结束后自动继续。\n设置与缓存保存在 {settings.path.parent}", "muted", True))
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
