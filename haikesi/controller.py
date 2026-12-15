@@ -14,7 +14,9 @@ from .app import CardOverlay, DetailOverlay, HotkeyFilter
 from .builds import BuildWriter
 from .data import UPDATE_BUDGET
 from .game import GameClient, GameState, LiveHeroResolver, IN_GAME_PHASES
-from .presentation import hero_html
+from .companion import Companion
+from .feedback import save_titles
+from .maintenance import MaintenanceDialog
 from .recognition import RecognitionEngine, FrameContext, ResultGate, VisualGuard
 from .recommendation import recommend
 from .shop_overlay import ShopOverlay
@@ -56,20 +58,29 @@ class Events(QObject):
     progress = Signal(object)
     builds = Signal(object)
     capture_status = Signal(object)
+    feedback = Signal(str)
 
 
-def present_offer(cards, store, hero_id, offer, revoked, rect):
+def present_offer(cards, store, hero_id, offer, revoked, rect, companion=None):
     """Keep confirmed positions stable. A changing column never shows an old score."""
     ids = [None if offer.group_changed or pending or (i < len(revoked) and revoked[i]) else aid
            for i, (aid, pending) in enumerate(zip(offer.slots, offer.pending_columns))]
     rows = recommend(store, hero_id, ids)
+    if companion:
+        companion.advise(rows, hero_id, ids)
+    timed_out = getattr(offer, "timed_out", ())
+    icons = getattr(offer, "icon_columns", ())
     for i, card in enumerate(cards):
         box = offer.boxes[i] if i < len(offer.boxes) else None
         if (i >= len(rows) or not box or not (rect.left <= box[0] < box[2] <= rect.right
                                               and rect.top <= box[1] < box[3] <= rect.bottom)):
             card.hide()
         elif ids[i]:
+            if i < len(icons) and icons[i]:
+                rows[i]["icon"] = True
             card.present(rows[i], box, rect)
+        elif i < len(timed_out) and timed_out[i]:
+            card.present({"pending": True, "preferred": False, "id": None, "timed_out": True}, box, rect)
         elif (offer.group_changed or offer.pending_columns[i]
               or (offer.slots[i] is None and offer.matched() >= 2)):
             card.present({"pending": True, "preferred": False, "id": None}, box, rect)
@@ -91,6 +102,7 @@ class VisionLoop:
         self.latest_event = None
         self.latest_capture_event = None
         self.capture_fingerprint = None
+        self.feedback_request = None
         self.probe = Win32Probe()
         self.thread = threading.Thread(target=self.run, daemon=True, name="local-capture")
         self.thread.start()
@@ -100,11 +112,35 @@ class VisionLoop:
             before = self.context.identity() if self.context else None
             after = context.identity() if context else None
             if before != after:
+                self.feedback_request = None
                 self.revision += 1
                 self.latest_event = (after, self.revision)
                 self.latest_capture_event = (after, self.revision)
                 self.capture_fingerprint = None
             self.context = context
+
+    def request_feedback(self, ctx):
+        with self.lock:
+            self.feedback_request = (ctx.identity(), time.monotonic())
+
+    def feedback(self, frame, ctx, offer, revoked):
+        with self.lock:
+            request = getattr(self, "feedback_request", None)
+            if not request or request[0] != ctx.identity():
+                return
+            if ctx.captured_at < request[1]:
+                return
+            self.feedback_request = None
+        saved = False
+        try:
+            if (time.monotonic() - request[1] < 2 and win.is_foreground(ctx.hwnd)
+                    and not any(revoked) and offer is not SHOP_OPEN):
+                saved = save_titles(self.directory, frame, ctx.geometry[:2], offer)
+        except Exception:
+            self.events.feedback.emit("标题反馈保存失败，请检查本地数据目录。")
+            return
+        self.events.feedback.emit("已保存候选标题和识别结果到本机 feedback 文件夹。" if saved
+                                  else "未找到稳定的候选标题，未保存图片。")
 
     def publish(self, signal, context, payload):
         """Publish only for the active capture epoch; GUI checks this authority."""
@@ -148,13 +184,15 @@ class VisionLoop:
             self.latest_event = (self.context.identity() if self.context else None, self.revision)
 
     def infer(self, frame, ctx):
-        sha = (self.store.metadata("augments").get("sha256"), self.store.metadata("heroes").get("sha256"))
+        sha = (self.store.metadata("augments").get("sha256"), self.store.metadata("heroes").get("sha256"),
+               getattr(self.store, "title_revision", 0))
         if self.engine is None or sha != self.dictionary_sha:
             self.engine = RecognitionEngine(self.store.augments(), self.resources / "models", self.directory)
             self.dictionary_sha = sha
             self.engine_identity = None
         if ctx.identity() != self.engine_identity:
-            self.engine.reset(recalibrate=self.engine_identity is not None and ctx.geometry != self.engine_identity[2])
+            self.engine.reset(hero_id=ctx.hero_id,
+                              recalibrate=self.engine_identity is not None and ctx.geometry != self.engine_identity[2])
             self.engine_identity = ctx.identity()
             self.shop_detector = ShopDetector()
             self.in_shop = False
@@ -162,7 +200,7 @@ class VisionLoop:
         # worker. Never infer that the shop opened just because P was pressed.
         if ctx.hero_id and self.shop_detector.scan(frame, self.engine.detector.ocr):
             if not self.in_shop:
-                self.engine.reset()
+                self.engine.reset(hero_id=ctx.hero_id)
             self.in_shop = True
             return SHOP_OPEN
         self.in_shop = False
@@ -291,6 +329,8 @@ class VisionLoop:
                         future, source = None, None
                         offer = completed.result()
                         if gate.accept(source_ctx):
+                            if getattr(self, "feedback_request", None):
+                                self.feedback(source_frame, source_ctx, offer, ())
                             if offer is SHOP_OPEN:
                                 guard.clear()
                                 missing_since = None
@@ -359,7 +399,7 @@ class VisionLoop:
                         self.engine_identity = None
                     failures += 1
                     retry_at = time.monotonic() + min(5, 2 ** min(failures - 1, 3))
-                self.stop.wait(max(.02, .1 - (time.monotonic() - started)))
+                self.stop.wait(max(.02, getattr(self, "interval", .1) - (time.monotonic() - started)))
         finally:
             close_session()
             pool.shutdown(wait=False, cancel_futures=True)
@@ -369,6 +409,8 @@ class Controller(QObject):
     def __init__(self, view, store, settings, resources, directory, *, offline=False):
         super().__init__(view)
         self.view, self.store, self.settings = view, store, settings
+        self.view.controller = self
+        self.overlays_hidden = False
         self.resources, self.directory = resources, directory
         self.offline = offline
         self.events = Events()
@@ -408,10 +450,18 @@ class Controller(QObject):
         self.detail = DetailOverlay()
         win.add_companion(int(self.detail.winId()))
         self.hotkey = HotkeyFilter(self.toggle_details)
-        QApplication.instance().installNativeEventFilter(self.hotkey)
-        self.apply_settings()
+        self.visibility_key = HotkeyFilter(self.toggle_overlays, 0x484C, 3)
+        self.feedback_key = HotkeyFilter(self.save_feedback, 0x484D, 3)
+        for key in (self.hotkey, self.visibility_key, self.feedback_key):
+            QApplication.instance().installNativeEventFilter(key)
+        view.setup_tray(self)
+        self.companion = Companion(self)
+        view.maintenance.clicked.connect(self.maintenance)
         self.vision = VisionLoop(self.events, store, resources, directory)
+        self.apply_settings()
         self.events.game.connect(self.on_game)
+        self.events.game.connect(self.companion.observe)
+        self.events.feedback.connect(self.notice)
         self.events.offer.connect(self.on_offer)
         self.events.shop_open.connect(self.on_shop_open)
         self.events.hidden.connect(self.on_hidden)
@@ -435,10 +485,50 @@ class Controller(QObject):
         self.view.pause.setText("继续识别" if self.paused else "暂停识别")
 
     def apply_settings(self):
+        opts = self.view.options
+        self.vision.interval = (.16, .10, .07)[opts["speed"]]
+        for card in self.cards:
+            card.options = opts
+            card.setWindowOpacity(opts["opacity"] / 100)
+            card._presented_rect = None
+            card.update()
+        self.companion.history()
+        failed = [name for key, name in ((self.visibility_key, "F8"), (self.feedback_key, "F9"))
+                  if not key.register(name)]
+        self.view.hotkey_hint.setToolTip("Ctrl+Alt+" + " / ".join(failed) + " 被占用" if failed else
+                                       "Ctrl+Alt+F8 显隐提示　Ctrl+Alt+F9 本地标题反馈")
         if not self.hotkey.register(self.settings.get("hotkey")):
             self.view.hotkey_hint.setText(f'{self.settings.get("hotkey")} 不可用，请在设置中更换')
         else:
             self.view.hotkey_hint.setText(self.view.shortcut_text())
+
+    def notice(self, message):
+        self.view.footer.setText(message)
+        if self.view.tray and not self.current_context:
+            self.view.tray.showMessage("海克斯助手", message)
+
+    def toggle_overlays(self):
+        self.overlays_hidden = not self.overlays_hidden
+        self.epoch += 1
+        self.hide_cards()
+        self.detail.hide()
+        self.tick()
+        self.show_status()
+
+    def save_feedback(self):
+        if self.current_context and self.last_offer_time and win.is_foreground(self.current_context.hwnd):
+            self.vision.request_feedback(self.current_context)
+        else:
+            self.notice("未识别到前台游戏候选，未保存图片。")
+
+    def maintenance(self):
+        def busy():
+            return bool(self.state.phase in SHOP_PHASES or self.state.in_game or self.updating
+                        or self.builds_busy or win.find_game_window())
+        dialog = MaintenanceDialog(self.view, self.store, self.directory, self.settings, busy,
+                                   self.view.quit_app, offline=self.offline)
+        dialog.exec()
+        dialog.deleteLater()
 
     def poll_game(self):
         client, previous_path = None, None
@@ -547,6 +637,8 @@ class Controller(QObject):
         active = self.current_context is not None or (s.in_game and self.effective_hex())
         if self.paused:
             message = "识别已暂停"
+        elif getattr(self, "overlays_hidden", False):
+            message = "局内提示已隐藏 · Ctrl+Alt+F8 恢复"
         elif active and diagnostic and not diagnostic.allowed and diagnostic.code != "TARGET_BACKGROUND":
             message = "窗口采集 / 识别暂不可用"
         elif active and not self.current_context:
@@ -637,7 +729,8 @@ class Controller(QObject):
         hwnd = win.find_game_window()
         rect = win.client_rect(hwnd) if hwnd else None
         foreground = hwnd and win.is_foreground(hwnd)
-        allowed = not self.paused and self.effective_hex() and foreground and rect
+        allowed = (not self.paused and not getattr(self, "overlays_hidden", False)
+                   and self.effective_hex() and foreground and rect)
         if hwnd:
             self.cancel_update.set()
         if not allowed:
@@ -687,6 +780,8 @@ class Controller(QObject):
         if not self.last_shop_time:
             self.hide_cards()
         self.last_shop_time = ctx.captured_at
+        if companion := getattr(self, "companion", None):
+            self.shop_overlay.set_context(*companion.context(ctx.hero_id))
         self.shop_overlay.present(self.store, ctx.hero_id, rect)
 
     def on_offer(self, packet):
@@ -696,14 +791,14 @@ class Controller(QObject):
         ctx, offer, revoked = payload
         current = self.current_context
         if (not current or current.identity() != ctx.identity() or time.monotonic() - ctx.captured_at > 2
-                or not win.is_foreground(ctx.hwnd) or self.paused):
+                or ctx.hero_id != self.active_hero or not win.is_foreground(ctx.hwnd) or self.paused):
             return
         rect = win.client_rect(ctx.hwnd)
         if not rect or (rect.left, rect.top, rect.width, rect.height) != ctx.geometry:
             return
         self.shop_overlay.hide()
         self.last_shop_time = 0.0
-        present_offer(self.cards, self.store, self.active_hero, offer, revoked, rect)
+        present_offer(self.cards, self.store, self.active_hero, offer, revoked, rect, getattr(self, "companion", None))
         self.last_offer_time = time.monotonic()
 
     def on_hidden(self, packet):
@@ -727,6 +822,8 @@ class Controller(QObject):
                     card.hide()
                 # Partial observations never retain a preferred badge.
                 card.row["preferred"] = False
+                if card.row.get("skill_priority"):
+                    card.row.update(skill_priority=None, message="等待完整选项")
                 card.update()
 
     def toggle_details(self):
@@ -736,7 +833,7 @@ class Controller(QObject):
         ctx = self.current_context
         if not ctx or not win.is_foreground(ctx.hwnd):
             return
-        self.detail.browser.setHtml(hero_html(self.store, self.active_hero))
+        self.companion.details()
         rect = win.client_rect(ctx.hwnd)
         if rect:
             scale = max(.8, rect.height / 1080)
@@ -924,6 +1021,8 @@ class Controller(QObject):
             self.vision.refresh_dictionary()
             self.view.reload_heroes()
             self.view.set_hero(self.active_hero)
+            if companion := getattr(self, "companion", None):
+                companion.reload()
             self.last_build_key = None
             self.build_retry_at = 0
         if result.get("timed_out"):
@@ -958,7 +1057,13 @@ class Controller(QObject):
         self.epoch += 1
         self.current_context = None
         self.vision.configure(None)
-        self.hotkey.unregister()
+        for key in (self.hotkey, getattr(self, "visibility_key", None), getattr(self, "feedback_key", None)):
+            if key:
+                key.unregister()
+                if QApplication.instance() and isinstance(key, HotkeyFilter):
+                    QApplication.instance().removeNativeEventFilter(key)
+        if getattr(self.view, "tray", None):
+            self.view.tray.hide()
         self.hide_cards()
         self.detail.hide()
         # Exiting in a match intentionally leaves item sets until a safe startup.

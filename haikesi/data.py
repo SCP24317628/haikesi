@@ -617,6 +617,8 @@ class DataStore:
         self._update_lock = threading.Lock()
         self._icon_checks = {}
         self._icon_manifests = {}
+        self._supplement = None
+        self.title_revision = 0
         self.client = client if client is not None else TencentClient(interval=.11, timeout=4, retries=0)
 
     @staticmethod
@@ -672,7 +674,68 @@ class DataStore:
         return self._get("heroes")
 
     def augments(self) -> dict:
-        return self._get("augments")
+        entries = self._get("augments")
+        # Tencent 101 ranks ARAM_Quest_VoidImmolation, but the 16.24 KIWI
+        # dictionary omits its card title. Apply this to the verified copy
+        # only. Neither the snapshot nor later cache updates need patching.
+        if entries and "1361" not in entries:
+            entries["1361"] = {"id": "1361", "name": "艾卡西亚的陷落", "rarity": "prismatic",
+                               "modes": ["KIWI"], "icon": "", "desc": "", "is_new": False,
+                               "is_pbe": False, "name_source": "游戏卡面"}
+        with self._lock:
+            if self._supplement is None:
+                self._supplement = {}
+                try:
+                    self._supplement = self._validated_titles(self.cache / "titles.json")
+                except (OSError, ValueError, RecursionError):
+                    pass
+            extra = self._supplement
+        if extra:
+            rank = self.augment_rank()
+            for aid, name in extra.items():
+                if aid not in entries and aid in rank:
+                    entries[aid] = {"id": aid, "name": name, "rarity": None, "icon": "", "desc": "",
+                                    "modes": ["KIWI"], "name_source": "本地补充"}
+        return entries
+
+    def _validated_titles(self, path):
+        from .vision.matcher import normalize
+        def unique(pairs):
+            if len(dict(pairs)) != len(pairs):
+                raise DataError("补充表里有重复编号")
+            return dict(pairs)
+        with path.open("rb") as f:
+            raw = f.read(16385)
+        if len(raw) > 16384:
+            raise DataError("卡名补充表过大")
+        rows = json.loads(raw, object_pairs_hook=unique)
+        if not isinstance(rows, dict) or len(rows) > 128:
+            raise DataError("补充表应为不超过 128 条的编号与名称对照表")
+        observed = {normalize(a.get("name", "")) for a in self._resource("augments")["data"].values()}
+        observed.add("艾卡西亚的陷落")
+        ranked = self.augment_rank()
+        accepted = {}
+        for aid, name in rows.items():
+            if (not re.fullmatch(r"[1-9][0-9]{0,8}", aid) or not isinstance(name, str)
+                    or not re.fullmatch(r"[一-鿿A-Za-z0-9 ·：:！!，、？?（）-]{2,32}", name)
+                    or len(normalize(name)) < 2):
+                raise DataError("强化编号或卡名无效")
+            if aid in ranked and aid not in self._resource("augments")["data"] and aid != "1361":
+                if normalize(name) in observed:
+                    raise DataError("卡名与已有强化重复")
+                observed.add(normalize(name))
+                accepted[aid] = name
+        return accepted
+
+    def import_titles(self, path):
+        with self._lock:
+            extra = self._validated_titles(path)
+            if not extra:
+                raise DataError("没有可补充的榜单卡名")
+            atomic_json(self.cache / "titles.json", extra)
+            self._supplement = extra
+            self.title_revision += 1
+            return len(extra)
 
     def items(self) -> dict:
         return self._get("items")

@@ -1,6 +1,8 @@
 """Display official Tencent rankings without inventing scores or hero win rates."""
 from __future__ import annotations
 
+from .pentakill import SKILL_KEYS, skill_recommendations
+
 
 def top_augments(store, hero_id, detail) -> list[str]:
     """Tencent's ordered 顶级符文 for the same observation as the displayed ranks."""
@@ -71,6 +73,9 @@ def recommend(store, hero_id, augment_ids: list[str | None]) -> list[dict]:
                      "stat_date": store.metadata("hero_" + str(hero_id)).get("stat_date") if detail else None,
                      "overall_stat_date": store.metadata("augment_rank").get("stat_date"),
                      "message": "请选择英雄" if not known_hero else "" if hero_tier and hero_rank is not None else "暂无官方数据"})
+    if any(row["id"] in SKILL_KEYS for row in rows):
+        skill_recommendations(rows, hero_id if known_hero else None)
+        return rows
     complete = len(rows) in (3, 4) and all(row["known"] for row in rows) and len({r["id"] for r in rows}) == len(rows)
     if not complete or not detail:
         return rows

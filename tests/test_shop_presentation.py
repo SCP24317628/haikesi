@@ -73,6 +73,8 @@ if __name__ == "__main__":
     assert view.tabs.tabText(0) in overlay.windowTitle()
     assert "以游戏商店为准" in view.data_info.toPlainText()
     for browser in (view.details, overlay.browser):
+        assert "五杀摇滚" in browser.toPlainText() and "Q ＞ E ＞ W" in browser.toPlainText()
+        assert "助手建议" in browser.toPlainText() and "解脱之触" in browser.toPlainText()
         assert "按 P 打开游戏商店" in browser.toPlainText()
         assert "配装方案" in browser.toPlainText()
         assert browser.horizontalScrollBar().maximum() == 0

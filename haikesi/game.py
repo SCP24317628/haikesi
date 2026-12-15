@@ -40,6 +40,7 @@ class GameState:
     in_game: bool = False
     game_root: Path | None = None
     error: str = ""
+    bench_ids: list[str] = field(default_factory=list)
 
 
 def _live_hero(heroes: dict) -> str | None:
@@ -505,6 +506,7 @@ class GameClient:
                 self._local_summoner = None
             hero_id = self._last.hero_id if same_match else None
             team_ids = list(self._last.team_ids) if same_match else []
+            bench_ids = []
             if phase == "ChampSelect":
                 selection = self._get("/lol-champ-select/v1/session")
                 if not isinstance(selection, dict) or not isinstance(selection.get("myTeam", []), list):
@@ -514,6 +516,11 @@ class GameClient:
                 # Some client versions serialize a cell number as a string.
                 # Zero is a valid seat, unlike a champion ID of zero.
                 local_cell = str(selection.get("localPlayerCellId"))
+                bench = selection.get("benchChampions")
+                if selection.get("benchEnabled") is not False and isinstance(bench, list):
+                    bench_ids = list(dict.fromkeys(
+                        hid for slot in bench[:30] if isinstance(slot, dict)
+                        and (hid := _positive_id(slot.get("championId")))))
                 local_rows = []
                 hero_id, team_ids = None, []
                 for player in selection.get("myTeam", []):
@@ -546,7 +553,7 @@ class GameClient:
                 self._local_summoner = None
             result = GameState(True, phase, hero_id, team_ids, game_id, queue_id,
                                queue_id in HEX_QUEUES, phase in IN_GAME_PHASES,
-                               self._connection.root, "")
+                               self._connection.root, "", bench_ids)
             self._last = result
             self._game_missing_since = None
             return result

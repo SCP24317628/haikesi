@@ -1,10 +1,34 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][string]$BuildDirectory,
-    [string]$InnoCompiler = ''
+    [string]$InnoCompiler = '',
+    [string]$SigningThumbprint = $env:HAIKESI_SIGNING_THUMBPRINT
 )
 
 $ErrorActionPreference = 'Stop'
+$certificate = $null
+if ($SigningThumbprint) {
+    if ($SigningThumbprint -notmatch '^[a-fA-F0-9]{40}$') {
+        throw 'Provide the 40-character thumbprint of a trusted CurrentUser code-signing certificate.'
+    }
+    $certificate = Get-ChildItem -LiteralPath 'Cert:\CurrentUser\My' -CodeSigningCert |
+        Where-Object { $_.Thumbprint -eq $SigningThumbprint } | Select-Object -First 1
+    if (!$certificate -or !$certificate.HasPrivateKey -or !$certificate.Verify() -or
+        $certificate.NotBefore -gt (Get-Date) -or $certificate.NotAfter -le (Get-Date)) {
+        throw 'The requested trusted code-signing certificate with a private key is unavailable or expired.'
+    }
+}
+
+function Set-HaikesiReleaseSignature {
+    param([Parameter(Mandatory)][string]$File)
+    $signed = Set-AuthenticodeSignature -LiteralPath $File -Certificate $certificate -HashAlgorithm SHA256
+    $verified = Get-AuthenticodeSignature -LiteralPath $File
+    if ($signed.Status -ne 'Valid' -or $verified.Status -ne 'Valid' -or
+        $verified.SignerCertificate.Thumbprint -ne $SigningThumbprint) {
+        throw "Failed to verify the requested Authenticode signature: $File"
+    }
+}
+
 $BuildDirectory = (Resolve-Path -LiteralPath $BuildDirectory).Path
 $app = Join-Path $BuildDirectory 'portable\Haikesi'
 $archive = Join-Path $BuildDirectory 'archives'
@@ -35,18 +59,34 @@ $source = Join-Path $BuildDirectory 'installer-input'
 if (Test-Path -LiteralPath $source) { throw 'Installer staging directory already exists.' }
 [IO.Compression.ZipFile]::ExtractToDirectory($zip, $source)
 $staged = Join-Path $source "Haikesi-$version-win-x64"
+$stagedExe = Join-Path $staged 'Haikesi.exe'
+if ($certificate) {
+    # Only sign the installation copy. The verified portable ZIP stays unchanged.
+    $inventory = Join-Path $staged '_internal\FILES.sha256'
+    $rows = [IO.File]::ReadAllLines($inventory)
+    $oldEntry = (Get-FileHash -LiteralPath $stagedExe).Hash.ToLowerInvariant() + '  Haikesi.exe'
+    $index = [Array]::IndexOf($rows, $oldEntry)
+    if ($index -lt 0) { throw 'The staged executable does not match its verified file inventory.' }
+    Set-HaikesiReleaseSignature -File $stagedExe
+    $rows[$index] = (Get-FileHash -LiteralPath $stagedExe).Hash.ToLowerInvariant() + '  Haikesi.exe'
+    [IO.File]::WriteAllLines($inventory, $rows, [Text.UTF8Encoding]::new($false))
+} else {
+    Write-Output 'No signing certificate requested. Building an unsigned installer.'
+}
 $script = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..\packaging\Haikesi.iss')).Path
 & $compiler '/Q' "/DAppVersion=$version" "/DAppSource=$staged" "/O$archive" $script
 if ($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath $setup)) { throw 'Installer compilation failed' }
+if ($certificate) { Set-HaikesiReleaseSignature -File $setup }
 $info = (Get-Item -LiteralPath $setup).VersionInfo
 $numericVersion = @($info.ProductMajorPart, $info.ProductMinorPart, $info.ProductBuildPart, $info.ProductPrivatePart) -join '.'
-if ($numericVersion -ne "$version.0" -or $info.ProductVersion.Trim() -ne "$version.0") {
+$fileVersion = @($info.FileMajorPart, $info.FileMinorPart, $info.FileBuildPart, $info.FilePrivatePart) -join '.'
+if ($numericVersion -ne "$version.0" -or $fileVersion -ne "$version.0" -or $info.ProductVersion.Trim() -ne "$version.0") {
     throw 'Installer version mismatch'
 }
 $digest = (Get-FileHash -LiteralPath $setup).Hash.ToLowerInvariant()
 $manifest = Join-Path $archive 'DELIVERY.json'
 $delivery = Get-Content -LiteralPath $manifest -Raw -Encoding UTF8 | ConvertFrom-Json
-$delivery.archives += [ordered]@{file='Haikesi-Setup.exe'; bytes=(Get-Item -LiteralPath $setup).Length; sha256=$digest}
+$delivery.archives += [ordered]@{file='Haikesi-Setup.exe'; bytes=(Get-Item -LiteralPath $setup).Length; sha256=$digest; signed=[bool]$certificate}
 $delivery | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $manifest -Encoding utf8
 Add-Content -LiteralPath (Join-Path $archive 'SHA256SUMS.txt') -Value "$digest  Haikesi-Setup.exe" -Encoding ascii
 Write-Output "Installer: $setup ($digest)"

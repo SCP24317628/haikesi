@@ -8,13 +8,14 @@ from __future__ import annotations
 import math
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import numpy as np
 
 from .vision.detector import AugmentDetector, Offer, fingerprint, fp_changed
-from .vision.matcher import NameMatcher
+from .vision.icon_matcher import IconMatcher, card_row, icon_crop, icon_fingerprint
+from .vision.skill_titles import OfferMatcher
 from .vision.ocr import OCR
 from .vision.window import Rect
 
@@ -71,11 +72,11 @@ class VisualGuard:
     ``changed(current_frame, origin)`` returns a latched per-column mask.
     A pending or unknown column stays revoked until
     ``arm`` receives a NEW real OCR observation with no pending flag for it.
-    Cached observations never clear revoked columns. Card art and titles animate,
-    so pixel differences must not independently revoke a confirmed identity;
-    the detector's consecutive OCR confirmation owns identity changes. Invalid
-    crops and geometry changes still revoke immediately, while persistent OCR
-    misses are expired by VisionLoop within 350 ms.
+    Title cache hits never clear revoked columns. Card animation alone does
+    not revoke confirmed text. Art-only results require the icon to remain
+    visible and unchanged between the source and displayed frame. Invalid crops
+    and geometry changes revoke immediately, while persistent OCR misses are
+    expired by VisionLoop within 350 ms.
     """
     def __init__(self):
         self.clear()
@@ -83,6 +84,7 @@ class VisualGuard:
     def clear(self) -> None:
         self.boxes: tuple = ()
         self.fingerprints: tuple = ()
+        self.icons: tuple = ()
         self.revoked: tuple[bool, ...] = ()
         self.observation = -1
         self.shape = None
@@ -101,14 +103,20 @@ class VisualGuard:
         return frame[y0:y1, x0:x1]
 
     def arm(self, frame: np.ndarray, offer: Offer, origin=(0, 0)) -> None:
-        if offer.observation == self.observation and self.boxes:
+        if (offer.observation == self.observation and self.boxes
+                and not any(offer.icon_columns) and not any(icon is not None for icon in self.icons)):
             return
         self.boxes = tuple(offer.boxes)
         self.origin, self.shape = tuple(origin), frame.shape[:2]
         crops = [self._crop(frame, box, origin) for box in self.boxes]
         self.fingerprints = tuple(None if crop is None else fingerprint(crop) for crop in crops)
-        self.revoked = tuple(bool(pending or aid is None or fp is None or offer.group_changed)
-                             for pending, aid, fp in zip(offer.pending_columns, offer.slots, self.fingerprints))
+        # An art-only result is revalidated even on a title-cache hit.
+        self.icons = tuple(icon_fingerprint(frame, box, origin) if used else None
+                           for used, box in zip(offer.icon_columns, self.boxes))
+        self.revoked = tuple(bool(pending or aid is None or fp is None or offer.group_changed
+                                  or (offer.icon_columns[i] and self.icons[i] is None))
+                             for i, (pending, aid, fp) in enumerate(zip(
+                                 offer.pending_columns, offer.slots, self.fingerprints)))
         self.observation = offer.observation
 
     def changed(self, frame: np.ndarray, origin=(0, 0), *, now=None) -> tuple[bool, ...]:
@@ -117,9 +125,14 @@ class VisualGuard:
             self.revoked = (True,) * len(self.boxes)
             return self.revoked
         updated = []
-        for old, box, already in zip(self.fingerprints, self.boxes, self.revoked):
+        for old, box, already, icon in zip(self.fingerprints, self.boxes, self.revoked, self.icons):
             crop = self._crop(frame, box, origin)
-            updated.append(already or crop is None or old is None)
+            revoked = already or crop is None or old is None
+            if icon is not None and not revoked:
+                current = icon_fingerprint(frame, box, origin)
+                revoked = (current is None or float(icon @ current) < .96
+                           or fp_changed(old, fingerprint(crop)))
+            updated.append(revoked)
         self.revoked = tuple(updated)
         return self.revoked
 
@@ -138,24 +151,76 @@ class RecognitionEngine:
                     if isinstance(value, dict)}
         # Conservative matching with ambiguity margin. Color is diagnostic only:
         # an upstream metadata rarity discrepancy must not change official data.
-        matcher = NameMatcher(names, threshold=84.0, min_margin=6.0)
+        self._names = names
+        self._hero_id = None
+        matcher = OfferMatcher(names)
         self.detector = AugmentDetector(matcher, Path(state_dir) / "calibration.json",
                                        ocr=ocr if ocr is not None else OCR(model_dir), rarities=rarities)
         self.detector.color_check = "log"
+        self._icons = IconMatcher(augments, Path(model_dir).parent / "tencent")
+        self._clear_partial()
         self._last_full = -math.inf
         self._lock = threading.Lock()
 
-    def reset(self, recalibrate: bool = False) -> None:
+    def reset(self, recalibrate: bool = False, *, hero_id=None) -> None:
         with self._lock:
+            self._clear_partial()
             self.detector.clear_tracking()
+            if hero_id != self._hero_id:
+                self.detector.set_matcher(OfferMatcher(self._names, hero_id))
+                self._hero_id = hero_id
             if recalibrate:
                 self.detector.reset_calibration()
             self._last_full = -math.inf
 
+    def _clear_partial(self):
+        self._partial_key = None
+        self._missing_since = None
+        self._icon_candidate = None
+
+    def _complete(self, offer: Offer | None, frame, origin) -> Offer | None:
+        # Never put art into the title cache. Missing titles continue their
+        # normal OCR retries, including while an icon or timeout is displayed.
+        if (offer is None or offer.group_changed or len(offer.slots) not in (3, 4)
+                or offer.slots.count(None) != 1 or len(set(offer.slots)) != len(offer.slots)
+                or any(pending and aid for pending, aid in zip(offer.pending_columns, offer.slots))):
+            self._clear_partial()
+            return offer
+        now = time.monotonic()
+        key = (frame.shape, tuple(origin), offer.key(), tuple(offer.boxes))
+        if key != self._partial_key:
+            self._clear_partial()
+            self._partial_key = key
+        i = offer.slots.index(None)
+        mask = tuple(j == i for j in range(len(offer.slots)))
+        hit = None
+        # Require calibrated strip geometry and distinct exact text anchors.
+        # The full-image search can return an inferred column with no box.
+        matcher = self.detector.matcher
+        if (offer.padded and not any(offer.pending_columns) and card_row(frame, offer.boxes, origin)
+                and all(matcher.exact(offer.texts[j]) == aid
+                        for j, aid in enumerate(offer.slots) if aid)
+                and not self.detector.non_offer_screen):
+            hit = self._icons.match(icon_crop(frame, offer.boxes[i], origin))
+        aid = hit[0] if hit and hit[0] not in offer.slots else None
+        confirmed = aid and aid == self._icon_candidate
+        self._icon_candidate = aid
+        if confirmed:
+            self._missing_since = None
+            slots, scores = offer.slots.copy(), offer.scores.copy()
+            slots[i], scores[i] = aid, hit[1] * 100
+            return replace(offer, slots=slots, scores=scores, icon_columns=mask)
+        if self._missing_since is None:
+            self._missing_since = now
+        if now - self._missing_since >= 2.0:
+            return replace(offer, timed_out=mask)
+        return offer
+
     def scan(self, frame: np.ndarray, origin=(0, 0)) -> Offer | None:
-        if frame.size == 0 or frame.ndim != 3 or frame.shape[2] != 3:
-            return None
         with self._lock:
+            if frame.size == 0 or frame.ndim != 3 or frame.shape[2] != 3:
+                self._clear_partial()
+                return None
             height, width = frame.shape[:2]
             win = Rect(origin[0], origin[1], width, height)
             self.detector.ensure_calibration(width, height)
@@ -167,16 +232,18 @@ class RecognitionEngine:
                     strip = frame[y:y+rect.height, x:x+rect.width]
                     offer = self.detector.check_strip(strip, win)
             if offer is not None:
-                return offer
+                return self._complete(offer, frame, origin)
             # Let the caller start its short miss timer immediately. Running the
             # much slower layout search first keeps ratings on screen after pick.
             if self.detector.non_offer_screen or self.detector.confirming_disappearance:
+                self._clear_partial()
                 return None
             now = time.monotonic()
             if self.detector.layout_suspect and self.detector.try_other_count(width, height):
+                self._clear_partial()
                 return None
             # Full OCR is a geometry fallback, capped at one scan per 3 seconds.
             if now-self._last_full >= 3.0:
                 self._last_full = now
-                return self.detector.scan_full(frame, origin)
-            return None
+                offer = self.detector.scan_full(frame, origin)
+            return self._complete(offer, frame, origin)

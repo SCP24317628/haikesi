@@ -167,11 +167,15 @@ class Offer:
     trace: dict | None = None  # 单调时钟诊断；不是卡片真实出现时刻，不进入 UI 状态。
     group_changed: bool = False  # 整组三选一正在换牌，暂不发布旧卡混合组
     pending_columns: tuple[bool, ...] = ()  # 旧身份留作确认基准，界面不再画该列旧分数；长度同 slots
+    icon_columns: tuple[bool, ...] = ()  # 标题未认出、已由唯一图标确认的列
+    timed_out: tuple[bool, ...] = ()     # 单列超时仅供提示，仍继续重读
 
     def __post_init__(self) -> None:
         n = len(self.slots)
-        if len(self.pending_columns) != n:
-            self.pending_columns = (tuple(self.pending_columns) + (False,) * n)[:n]
+        for attr in ("pending_columns", "icon_columns", "timed_out"):
+            values = getattr(self, attr)
+            if len(values) != n or not isinstance(values, tuple):
+                setattr(self, attr, (tuple(values) + (False,) * n)[:n])
 
     def key(self) -> tuple:
         return tuple(self.slots)
@@ -741,7 +745,10 @@ class AugmentDetector:
         group.sort(key=lambda t: t[0].cx)
         count, idx = self._layout_columns(group, W, H)
         slots, texts, scores, boxes = self._assign_columns(group, W, count=count, idx=idx)
-        complete = len(group) == count
+        slots = self.matcher.resolve_row(slots, texts)
+        if sum(bool(aid) for aid in slots) < 2:
+            return None
+        complete = all(slots)
         if complete:
             if not self._calibrate(group, W, H):
                 return None  # 不发布错误位置，也不污染已确认的校准。
@@ -1204,6 +1211,7 @@ class AugmentDetector:
                     slots[i], texts[i], scores[i] = hit, text, 100.0
                     cells[i].update(aid=hit, text=text, conf=confidence, score=100.0)
                     known.add(hit)
+        slots = self.matcher.resolve_row(slots, texts)
         # 检查和写回放在同一把锁里：clear_tracking 也拿这把锁，检查通过后不会再被清空
         with self._track_lock:
             if (self._cells is not cells_ref or self._pending is not pending_ref
@@ -1276,7 +1284,9 @@ class AugmentDetector:
     def _mark_display_pending(self, offer: Offer, fresh: list[bool]) -> None:
         if self._stable is None:
             return
-        pending = tuple(was or bool(read and new and new != old)
+        # A fresh blank can be an unreadable replacement after a reroll.
+        # Preserve the internal identity for confirmation but mask its rating.
+        pending = tuple(was or bool(read and new != old)
                         for was, read, old, new in zip(self._stable.pending_columns, fresh,
                                                       self._stable.slots, offer.slots))
         if pending != self._stable.pending_columns:
@@ -1338,8 +1348,9 @@ class AugmentDetector:
                 continue
             if aid == accepted[i]:
                 self._pending[i] = None
-                if aid is not None:
-                    display_pending[i] = False
+                # 一次新候选又读空时，空列本身已禁止发布旧推荐。
+                # 解除待确认标志，避免一直阻断这列的重试和超时提示。
+                display_pending[i] = False
                 continue
             prior = self._pending[i]
             first = prior["first"] if prior else now

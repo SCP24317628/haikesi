@@ -70,6 +70,10 @@ class NameMatcher:
     def __len__(self) -> int:
         return len(self._keys)
 
+    def resolve_row(self, slots, texts):
+        """Resolve contextual aliases after confidence and geometry checks."""
+        return slots
+
     def match(self, text: str) -> tuple[str | None, float]:
         q = normalize(text)
         try:

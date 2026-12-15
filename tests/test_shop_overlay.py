@@ -75,11 +75,11 @@ if __name__ == "__main__":
         guide = overlay._guide
         assert guide.hero.name == "凯特琳"
         assert all(len(row) == 6 for _, row in guide.sets) and len(guide.sets) == 3
-        if store.metadata("hero_51")["stat_date"] == "2026-12-12":
-            assert guide.start[0].name == "暴风之剑"
-            assert [rate for rate, _ in guide.sets] == ["45.72%", "49.43%", "53.87%"]
+        if store.metadata("hero_51")["stat_date"] == "2026-12-14":
+            assert [item.name for item in guide.start] == ["长剑", "守护者之刃"]
+            assert [rate for rate, _ in guide.sets] == ["45.94%", "48.91%", "53.94%"]
             assert guide.sets[0][1][2].name == "多米尼克领主的致意"
-            assert len(overlay._icons) == 12
+            assert len(overlay._icons) == 13
         picture = overlay.grab().toImage()
         assert (picture.width(), picture.height()) == (1680, 136)
         assert picture.pixelColor(0, 0).alpha() == 0

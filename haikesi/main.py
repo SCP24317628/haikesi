@@ -65,6 +65,7 @@ def _block_network() -> dict:
 
 def _snapshot_check(store, resource_dir: Path) -> dict:
     from PIL import Image
+    from .pentakill import priority_for, spell_names
     root = resource_dir / "tencent"
     manifest = json.loads((root / "snapshot_manifest.json").read_text(encoding="utf-8"))
     if manifest.get("complete") is not True:
@@ -80,10 +81,46 @@ def _snapshot_check(store, resource_dir: Path) -> dict:
     heroes = store.heroes()
     if not heroes or len(heroes) != manifest["heroes"]:
         raise ValueError("离线英雄字典不完整")
+    dictionary = store.augments()
+    ranked = set(store.augment_rank())
+    spells = json.loads((resource_dir / "spell_names.json").read_bytes())
+    priorities = json.loads((resource_dir / "pentakill_priorities.json").read_bytes())
+    if not isinstance(spells, dict) or spells.keys() != heroes.keys():
+        raise ValueError("五杀乐队技能表与随包英雄字典不一致")
+    # Aphelios has a different ability system. Show names only, never a default order.
+    if ("523" not in heroes or not isinstance(priorities, dict)
+            or priorities.keys() != heroes.keys() - {"523"}):
+        raise ValueError("五杀乐队建议应覆盖除厄斐琉斯以外的所有英雄")
+    # Use noncanonical column orders so a position-based recommendation fails.
+    offers = [(["3172", "3170", "3171"], "EQW"),
+              (["3171", "3173", "3170", "3172"], "WRQE")]
     for hero_id in heroes:
         if not store.metadata("hero_" + hero_id):
             raise ValueError("离线英雄详情缺失：" + hero_id)
-        store.hero_detail(hero_id)
+        ranked.update(row["id"] for row in store.hero_detail(hero_id)["augments"])
+        names = spell_names(hero_id)
+        if not names or names != spells[hero_id]:
+            raise ValueError("五杀乐队技能名不完整：" + hero_id)
+        order, reason = priority_for(hero_id)
+        if hero_id == "523":
+            if order or reason:
+                raise ValueError("厄斐琉斯应仅显示技能名")
+        elif (sorted(order) != list("EQW") or not reason.strip()
+              or priorities[hero_id] != {"order": order, "reason": reason}):
+            raise ValueError("五杀乐队建议缺失或无效：" + hero_id)
+        ranks = {key: rank for rank, key in enumerate(order, 1)}
+        for ids, keys in offers:
+            rows = store.recommend(hero_id, ids)
+            preferred = [row.get("skill_key") for row in rows if row["preferred"]]
+            if len(rows) != len(keys) or preferred != list(order[:1]):
+                raise ValueError("五杀乐队首选不唯一或与建议不符：" + hero_id)
+            for row, key in zip(rows, keys):
+                if (row.get("skill_key") != key or row.get("skill_name") != names[key]
+                        or row.get("skill_priority") != ranks.get(key)):
+                    raise ValueError(f"五杀乐队技能键、名称或顺序不符：{hero_id} {key}")
+    missing = sorted(aid for aid in ranked if not dictionary.get(aid, {}).get("name"))
+    if missing:
+        raise ValueError("榜单中存在未收录的强化名称：" + ", ".join(missing))
     urls = store.referenced_icons()
     for url in urls:
         icon = store.icon_path(url)
@@ -92,11 +129,15 @@ def _snapshot_check(store, resource_dir: Path) -> dict:
         with Image.open(icon) as picture:
             picture.verify()
     return {"resources": verified, "heroes": len(heroes), "hero_details": len(heroes),
+            "pentakill": {"heroes": len(spells), "spell_names": sum(map(len, spells.values())),
+                          "priorities": len(priorities), "names_only": ["523"],
+                          "offers_checked": len(heroes) * len(offers)},
             "hero_rank": len(store.hero_rank()), "augment_rank": len(store.augment_rank()),
-            "augments": len(store.augments()), "items": len(store.items()), "icons": len(urls)}
+            "augments": len(dictionary), "ranked_titles": len(ranked),
+            "items": len(store.items()), "icons": len(urls)}
 
 
-def _ocr_check(resource_dir: Path) -> dict:
+def _ocr_check(resource_dir: Path, store, directory: Path) -> dict:
     import numpy as np
     from PIL import Image, ImageDraw, ImageFont
     from .vision.ocr import OCR
@@ -120,7 +161,38 @@ def _ocr_check(resource_dir: Path) -> dict:
     text, confidence = engine.recognize(np.asarray(picture)[:, :, ::-1].copy())
     if text.replace(" ", "") != target:
         raise ValueError("合成中文标题 OCR 结果不匹配")
+    # Check the frozen title matcher and UI with synthetic cards only. Never
+    # create a game client, capture session or real overlay during diagnostics.
+    from .app import pick_text
+    from .recognition import RecognitionEngine
+    from .vision.detector import Calibration
+    size = (1920, 1080)
+    font = ImageFont.truetype(str(font_path), 30)
+    recognizer = RecognitionEngine(store.augments(), resource_dir / "models", directory, ocr=engine)
+
+    def replay(hero_id, titles, ids):
+        scene = Image.new("RGB", size, (25, 35, 48))
+        draw = ImageDraw.Draw(scene)
+        for title, (left, top, right, bottom) in zip(titles, Calibration.default(*size).pixel_boxes(*size)):
+            draw.text(((left+right)//2, (top+bottom)//2), title, fill="white", anchor="mm", font=font)
+        recognizer.reset(hero_id=hero_id)
+        offer = recognizer.scan(np.asarray(scene)[:, :, ::-1].copy())
+        if not offer or offer.slots != ids:
+            raise ValueError("合成标题与识别结果不符：" + "、".join(titles))
+        return store.recommend(hero_id, offer.slots)
+
+    titles = ("W技能", "透光奇点", "Q - 光之束缚")
+    skill_ids = ["3171", "3172", "3170"]
+    rows = replay("99", titles, skill_ids)
+    best = [pick_text(row)[0] for row in rows if row["preferred"]]
+    if best != ["E"]:
+        raise ValueError("拉克丝五杀摇滚合成卡片未标出 E")
+    cards = replay("39", ("无限循环往复", "最终形态", "艾卡西亚的陷落"), ["1388", "1344", "1361"])
+    if not all(pick_text(row)[0] for row in cards) or sum(row["preferred"] for row in cards) != 1:
+        raise ValueError("艾瑞莉娅合成卡片缺少评级或唯一首选")
     return {"models": len(MODEL_HASHES), "blank_image_lines": len(blanks), "synthetic_title": target,
+            "pentakill": {"synthetic_titles": titles, "recognized_ids": skill_ids, "preferred": best[0]},
+            "irelia": [{k: row[k] for k in ("id", "name", "tier", "rank", "preferred")} for row in cards],
             "recognized": text, "confidence": confidence, "elapsed_seconds": round(time.perf_counter() - started, 3),
             "gameplay_validation": False}
 
@@ -195,9 +267,19 @@ def diagnostics(report_path: Path | None, screenshot_path: Path | None, verify_f
             store = DataStore(resource_dir / "tencent", directory / "cache")
             if report_path:
                 report["checks"]["snapshot"] = _snapshot_check(store, resource_dir)
-                report["checks"]["ocr"] = _ocr_check(resource_dir)
+                report["checks"]["ocr"] = _ocr_check(resource_dir, store, directory)
                 report["checks"]["shop"] = _shop_check(store, directory)
             view = MainWindow(store, Settings(directory))
+            # Create the product pages without starting polling, global shortcuts,
+            # window capture, game discovery or update workers.
+            from .companion import Companion
+            from .game import GameState
+            from .app import DetailOverlay
+            from PySide6.QtCore import QObject
+            host = QObject(view)
+            host.store, host.view, host.directory = store, view, directory
+            host.state, host.detail = GameState(), DetailOverlay()
+            pages = Companion(host)
             view.set_hero("157" if "157" in store.heroes() else next(iter(store.heroes()), None))
             view.status.setText("离线界面自检 · 未连接游戏")
             view.status_detail.setText("此画面仅验证离线数据与界面加载，不代表游戏识别或商店实测。")
@@ -217,6 +299,12 @@ def diagnostics(report_path: Path | None, screenshot_path: Path | None, verify_f
             report["checks"]["qt"] = {"width": picture.width(), "height": picture.height(), "rendered": True,
                                        "chinese_glyph_available": True}
             if report_path:
+                for page in (pages.draft, pages.current.parentWidget(), pages.atlas.parentWidget(), pages.past.parentWidget()):
+                    view.tabs.setCurrentWidget(page)
+                    app.processEvents()
+                    if not page.isVisible() or page.grab().isNull():
+                        raise ValueError("2.0 功能页面离线渲染失败")
+                report["checks"]["companion"] = {"pages": 4, "missing_titles": len(pages.missing)}
                 view.tabs.setCurrentIndex(view.rating_tab)
                 app.processEvents()
                 names = [name.text() for _, name in view.top_picks.cells if name.text()]
@@ -249,6 +337,9 @@ def diagnostics(report_path: Path | None, screenshot_path: Path | None, verify_f
 
 
 def main(argv=None) -> int:
+    if (sys.argv[1:] if argv is None else argv) == ["--install-update"]:
+        from .updater import install_after_exit
+        return install_after_exit()
     parser = argparse.ArgumentParser(description="海克斯助手·纯净版")
     parser.add_argument("--offline", action="store_true", help="禁用腾讯数据下载，保留本地游戏检测")
     parser.add_argument("--minimized", action="store_true", help="最小化启动，不打断当前游戏")

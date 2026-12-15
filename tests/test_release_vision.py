@@ -40,6 +40,51 @@ def generated_cards(augments, ids, size):
 
 
 @pytest.mark.parametrize("size", SIZES)
+def test_irelia_icathia_quest_real_ocr(size, tmp_path, ocr):
+    store = DataStore(RESOURCES / "tencent", tmp_path / "cache")
+    engine = RecognitionEngine(store.augments(), RESOURCES / "models", tmp_path, ocr=ocr)
+    engine.reset(hero_id="39")
+    # Generate the titles independently of the dictionary under test.
+    titles = {"1388": "无限循环往复", "1344": "最终形态", "1361": "艾卡西亚的陷落"}
+    frame = generated_cards({aid: {"name": name} for aid, name in titles.items()}, list(titles), size)
+    for _ in range(3):
+        offer = engine.scan(frame)
+        assert offer and offer.slots == list(titles)
+        assert not any(offer.pending_columns) and not offer.group_changed
+        rows = store.recommend("39", offer.slots)
+        assert [row["preferred"] for row in rows] == [False, True, False]
+        assert (rows[2]["tier"], rows[2]["rank"]) == ("A", 67) and not rows[2]["message"]
+
+
+@pytest.mark.parametrize("hero_id,titles", [
+    ("28", ("憎恨之刺", "引诱", "鞭笞")), ("85", ("奥义！千鸟", "奥义！电刃", "奥义！雷铠"))])
+def test_short_spell_ocr_regressions(tmp_path, ocr, hero_id, titles):
+    store = DataStore(RESOURCES / "tencent", tmp_path / "cache")
+    engine = RecognitionEngine(store.augments(), RESOURCES / "models", tmp_path, ocr=ocr)
+    engine.reset(hero_id=hero_id)
+    frame = generated_cards({n: {"name": n} for n in titles}, titles, (1920, 1080))
+    offer = engine.scan(frame)
+    assert offer and offer.slots == ["3170", "3171", "3172"]
+
+
+@pytest.mark.parametrize("size", SIZES)
+@pytest.mark.parametrize("titles", [
+    ("Q", "W", "E"), ("Q技能", "W技能", "E技能"), ("光之束缚", "曲光屏障", "透光奇点"),
+    ("Q - 光之束缚", "W - 曲光屏障", "E - 透光奇点"), ("重型（Q）", "力量（W）", "鞭挞（E）"),
+    ("重型", "力量", "鞭挞"), ("强化 Q 技能", "强化 W 技能", "强化 E 技能")])
+def test_pentakill_titles_real_ocr_and_cached_offer(tmp_path, ocr, size, titles):
+    store = DataStore(RESOURCES / "tencent", tmp_path / "cache")
+    engine = RecognitionEngine(store.augments(), RESOURCES / "models", tmp_path, ocr=ocr)
+    engine.reset(hero_id="99")
+    cards = {i: {"name": name} for i, name in enumerate(titles)}
+    frame = generated_cards(cards, (1, 2, 0), size)
+    for _ in range(2):
+        offer = engine.scan(frame)
+        assert offer and offer.slots == ["3171", "3172", "3170"]
+        assert [r["preferred"] for r in store.recommend("99", offer.slots)] == [False, True, False]
+
+
+@pytest.mark.parametrize("size", SIZES)
 @pytest.mark.parametrize("count", [3, 4])
 def test_full_dictionary_and_negative_monitor_coordinates(size, count, tmp_path, ocr):
     augments = DataStore(RESOURCES / "tencent", tmp_path / "cache").augments()
