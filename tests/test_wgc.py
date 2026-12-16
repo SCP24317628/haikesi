@@ -230,7 +230,7 @@ def test_actual_wgc_on_own_qt_window(monkeypatch, tmp_path):
     """Only this test allows its own process/window. No production bypass flag."""
     from PySide6.QtWidgets import QApplication, QWidget
     from PySide6.QtCore import Qt
-    from haikesi.vision.window import client_rect, window_rect
+    from haikesi.vision.window import client_rect, window_rect, _visible_rect
     app = QApplication.instance() or QApplication([])
     window = QWidget()
     window.setWindowTitle("Haikesi WGC synthetic capture acceptance")
@@ -245,7 +245,9 @@ def test_actual_wgc_on_own_qt_window(monkeypatch, tmp_path):
         rectangle, outer = client_rect(handle), window_rect(handle)
         if rectangle is None or outer is None:
             raise wgc.CaptureError("TARGET_HIDDEN", "test window unavailable")
-        return wgc._Target(handle, os.getpid(), 1, "own-test-only", "own-process", rectangle, outer, None)
+        # Match the production probe. WGC can omit invisible DWM resize borders.
+        visible = _visible_rect(ctypes.windll.dwmapi.DwmGetWindowAttribute, handle)
+        return wgc._Target(handle, os.getpid(), 1, "own-test-only", "own-process", rectangle, outer, visible)
     monkeypatch.setattr(wgc, "_query_target", allow_test_target)
     capture = wgc.WindowCapture(hwnd)
     result = None
@@ -262,7 +264,11 @@ def test_actual_wgc_on_own_qt_window(monkeypatch, tmp_path):
                 break
         if result is None:
             pytest.skip("Native WGC provided no frame on this desktop")
-        assert result.image.shape[0:2] == (200, 320)
+        # Qt sets a logical size. The captured client uses physical pixels.
+        scale = window.devicePixelRatioF()
+        assert window.width() == 320 and window.height() == 200
+        assert result.rect == client_rect(hwnd)
+        assert result.image.shape == (round(200 * scale), round(320 * scale), 3)
         median = np.median(result.image.reshape(-1, 3), axis=0)
         assert np.all(np.abs(median-np.array([204,165,25])) < 8)
     finally:
