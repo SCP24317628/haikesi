@@ -7,18 +7,25 @@ import time
 from dataclasses import replace
 from pathlib import Path
 
-from PySide6.QtCore import QObject, Signal, QTimer
+from PySide6.QtCore import QObject, Signal, QTimer, Qt
 from PySide6.QtWidgets import QApplication
 
-from .app import CardOverlay, DetailOverlay, HotkeyFilter
+from .app import CardOverlay, DetailOverlay, HotkeyFilter, ReportNotice
 from .builds import BuildWriter
 from .data import UPDATE_BUDGET
+from .destiny import DESTINY, DestinyClick, DestinyFrames
 from .game import GameClient, GameState, LiveHeroResolver, IN_GAME_PHASES
 from .companion import Companion
-from .feedback import save_titles
-from .maintenance import MaintenanceDialog
+from . import draft_chat, match_chat
+from .report_flow import DraftIntent, match_key
+from .report_status import ReportStatus
+from .draft_overlay import DraftRateOverlay
+from .tab_panel import TabPanel
+from .rounds import RoundTracker
+from .maintenance import CAPTURE, MaintenanceDialog
 from .recognition import RecognitionEngine, FrameContext, ResultGate, VisualGuard
 from .recommendation import recommend
+from .pentakill import SKILL_KEYS
 from .shop_overlay import ShopOverlay
 from .vision import capture, window as win
 from .vision.shop import ShopDetector
@@ -38,9 +45,9 @@ def cleanup_phase(state):
             (state.phase == "ChampSelect" and state.connected and state.queue_id is not None and not state.is_hex)))
 
 
-def shop_target(state, manual_pick):
-    """Only an identified match can own shop files. A saved preference is not a pick."""
-    if not (state.connected and state.is_hex and state.phase in SHOP_PHASES and state.game_root):
+def shop_target(state, manual_pick, *, read_only=False):
+    """A confirmed match is required. Only the read-only panel can work without a game folder."""
+    if not (state.connected and state.is_hex and state.phase in SHOP_PHASES and (state.game_root or read_only)):
         return None
     hero = state.hero_id
     if not hero and manual_pick and manual_pick[:2] == (state.game_root, state.game_id):
@@ -50,6 +57,7 @@ def shop_target(state, manual_pick):
 
 class Events(QObject):
     game = Signal(object)
+    destiny_frame = Signal(object)
     offer = Signal(object)
     shop_open = Signal(object)
     hidden = Signal(object)
@@ -58,16 +66,24 @@ class Events(QObject):
     progress = Signal(object)
     builds = Signal(object)
     capture_status = Signal(object)
-    feedback = Signal(str)
+    draft_result = Signal(object)
+    match_result = Signal(object)
 
 
-def present_offer(cards, store, hero_id, offer, revoked, rect, companion=None):
+def present_offer(cards, store, hero_id, offer, revoked, rect, companion=None, *, pure_mode=False):
     """Keep confirmed positions stable. A changing column never shows an old score."""
     ids = [None if offer.group_changed or pending or (i < len(revoked) and revoked[i]) else aid
            for i, (aid, pending) in enumerate(zip(offer.slots, offer.pending_columns))]
-    rows = recommend(store, hero_id, ids)
-    if companion:
-        companion.advise(rows, hero_id, ids)
+    if pure_mode:
+        rows = recommend(store, hero_id, ids, pure_mode=True)
+        if companion:
+            # Skill upgrades aren't ordinary augment picks or a new round.
+            skills = any(aid in SKILL_KEYS or aid == "3176" for aid in ids)
+            companion.record_choices(hero_id, [] if skills else ids)
+    else:
+        rows = recommend(store, hero_id, ids)
+        if companion:
+            companion.advise(rows, hero_id, ids)
     timed_out = getattr(offer, "timed_out", ())
     icons = getattr(offer, "icon_columns", ())
     for i, card in enumerate(cards):
@@ -90,7 +106,7 @@ def present_offer(cards, store, hero_id, offer, revoked, rect, companion=None):
 
 class VisionLoop:
     """Capture and invalidate independently while the inference thread is busy."""
-    def __init__(self, events, store, resources, directory):
+    def __init__(self, events, store, resources, directory, *, watch_destiny=False):
         self.events, self.store, self.resources, self.directory = events, store, resources, directory
         self.stop = threading.Event()
         self.lock = threading.Lock()
@@ -102,8 +118,8 @@ class VisionLoop:
         self.latest_event = None
         self.latest_capture_event = None
         self.capture_fingerprint = None
-        self.feedback_request = None
         self.probe = Win32Probe()
+        self.destiny = DestinyFrames(events.destiny_frame) if watch_destiny else None
         self.thread = threading.Thread(target=self.run, daemon=True, name="local-capture")
         self.thread.start()
 
@@ -112,35 +128,11 @@ class VisionLoop:
             before = self.context.identity() if self.context else None
             after = context.identity() if context else None
             if before != after:
-                self.feedback_request = None
                 self.revision += 1
                 self.latest_event = (after, self.revision)
                 self.latest_capture_event = (after, self.revision)
                 self.capture_fingerprint = None
             self.context = context
-
-    def request_feedback(self, ctx):
-        with self.lock:
-            self.feedback_request = (ctx.identity(), time.monotonic())
-
-    def feedback(self, frame, ctx, offer, revoked):
-        with self.lock:
-            request = getattr(self, "feedback_request", None)
-            if not request or request[0] != ctx.identity():
-                return
-            if ctx.captured_at < request[1]:
-                return
-            self.feedback_request = None
-        saved = False
-        try:
-            if (time.monotonic() - request[1] < 2 and win.is_foreground(ctx.hwnd)
-                    and not any(revoked) and offer is not SHOP_OPEN):
-                saved = save_titles(self.directory, frame, ctx.geometry[:2], offer)
-        except Exception:
-            self.events.feedback.emit("标题反馈保存失败，请检查本地数据目录。")
-            return
-        self.events.feedback.emit("已保存候选标题和识别结果到本机 feedback 文件夹。" if saved
-                                  else "未找到稳定的候选标题，未保存图片。")
 
     def publish(self, signal, context, payload):
         """Publish only for the active capture epoch; GUI checks this authority."""
@@ -208,6 +200,7 @@ class VisionLoop:
 
     def run(self):
         guard, gate = VisualGuard(), ResultGate()
+        destiny = getattr(self, "destiny", None)
         pool = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="local-ocr")
         future, source, last_identity = None, None, None
         failures, retry_at = 0, 0.0
@@ -224,6 +217,8 @@ class VisionLoop:
             shop_visible = False
             guard.clear()
             gate.clear()
+            if destiny:
+                destiny.clear()
 
         def close_session():
             nonlocal session, last_sequence
@@ -329,8 +324,6 @@ class VisionLoop:
                         future, source = None, None
                         offer = completed.result()
                         if gate.accept(source_ctx):
-                            if getattr(self, "feedback_request", None):
-                                self.feedback(source_frame, source_ctx, offer, ())
                             if offer is SHOP_OPEN:
                                 guard.clear()
                                 missing_since = None
@@ -348,6 +341,9 @@ class VisionLoop:
                                 guard.arm(source_frame, offer, origin)
                                 revoked = guard.changed(frame, origin, now=ctx.captured_at)
                                 self.publish(self.events.offer, source_ctx, (source_ctx, offer, revoked))
+                            if destiny:
+                                row = None if offer is SHOP_OPEN else offer
+                                destiny.observe(source_ctx, source_frame, row, revoked if row else ())
                             shop_visible = offer is SHOP_OPEN
                     # Bridge an isolated OCR miss, but never keep an old group
                     # indefinitely. This also expires while the next OCR is busy;
@@ -406,13 +402,14 @@ class VisionLoop:
 
 
 class Controller(QObject):
-    def __init__(self, view, store, settings, resources, directory, *, offline=False):
+    def __init__(self, view, store, settings, resources, directory, *, offline=False, pure_mode=False):
         super().__init__(view)
         self.view, self.store, self.settings = view, store, settings
         self.view.controller = self
         self.overlays_hidden = False
         self.resources, self.directory = resources, directory
         self.offline = offline
+        self.pure_mode = pure_mode
         self.events = Events()
         self.state = GameState()
         self.active_hero = None
@@ -444,29 +441,65 @@ class Controller(QObject):
         self.was_in_game = False
         self.startup_cleaned = False
         self.checked_startup = False
-        self.build_writer = BuildWriter(directory / "builds")
+        self.build_writer = None if pure_mode else BuildWriter(directory / "builds")
         self.cards = [CardOverlay(i) for i in range(4)]
-        self.shop_overlay = ShopOverlay()
-        self.detail = DetailOverlay()
+        self.draft_rates = DraftRateOverlay() if pure_mode and not offline else None
+        self.draft_received_at = None
+        self.shop_overlay = ShopOverlay(pure_mode=pure_mode)
+        self.destiny_hint = ShopOverlay(pure_mode=True, hint=True) if pure_mode else None
+        self.destiny_click = DestinyClick()
+        self.destiny_match = None
+        self.destiny_inferred = self.destiny_shown = False
+        self.destiny_until = 0.
+        self.destiny_timer = QTimer(self)
+        self.destiny_timer.setInterval(16)
+        self.destiny_timer.timeout.connect(self.sample_destiny)
+        self.events.destiny_frame.connect(self.on_destiny_frame)
+        self.detail = TabPanel() if pure_mode else DetailOverlay()
+        self.rounds = RoundTracker(store) if pure_mode else None
         win.add_companion(int(self.detail.winId()))
-        self.hotkey = HotkeyFilter(self.toggle_details)
-        self.visibility_key = HotkeyFilter(self.toggle_overlays, 0x484C, 3)
-        self.feedback_key = HotkeyFilter(self.save_feedback, 0x484D, 3)
-        for key in (self.hotkey, self.visibility_key, self.feedback_key):
+        # Different IDs keep a delayed champion-select WM_HOTKEY out of the game.
+        self.report_key = HotkeyFilter(self.report_hotkey, 0x484E, poll_fallback=True)
+        self.match_key = HotkeyFilter(self.send_match_report, 0x4850, poll_fallback=True)
+        self.draft_registered = False
+        self.draft_intent = self.no_replay = self.countdown = None
+        self.draft_notice = ReportNotice()
+        self.match_notice = ReportNotice()
+        self.chat_guard = match_chat.ChatGuard()
+        self.report_status = ReportStatus(directory)
+        self.input_job = self.restore_job = None
+        self.input_timer = QTimer(self)
+        self.input_timer.setSingleShot(True)
+        self.input_timer.setTimerType(Qt.TimerType.PreciseTimer)
+        self.input_timer.timeout.connect(self.step_report_input)
+        self.match_request = self.report_client = None
+        self.match_cooldown = self.observed_at = 0.
+        self.match_scope = self.match_registered = False
+        self.shortcut_scope = None
+        self.guide_timer = QTimer(self)
+        self.guide_timer.setInterval(25)
+        self.guide_timer.timeout.connect(self.poll_guide_keys)
+        self.report_request = None
+        self.report_cooldown = 0.0
+        self.shortcuts = (self.report_key, self.match_key)
+        for key in self.shortcuts:
             QApplication.instance().installNativeEventFilter(key)
         view.setup_tray(self)
         self.companion = Companion(self)
+        self.companion.draft.report_requested.connect(self.send_draft_report)
+        self.events.draft_result.connect(self.on_draft_report)
+        self.events.match_result.connect(self.on_match_report)
         view.maintenance.clicked.connect(self.maintenance)
-        self.vision = VisionLoop(self.events, store, resources, directory)
+        self.vision = VisionLoop(self.events, store, resources, directory, watch_destiny=pure_mode)
         self.apply_settings()
         self.events.game.connect(self.on_game)
         self.events.game.connect(self.companion.observe)
-        self.events.feedback.connect(self.notice)
+        self.events.game.connect(self.watch_report)
         self.events.offer.connect(self.on_offer)
         self.events.shop_open.connect(self.on_shop_open)
         self.events.hidden.connect(self.on_hidden)
         self.events.capture_status.connect(self.on_capture_status)
-        self.events.error.connect(lambda message: view.status_detail.setText(message))
+        self.events.error.connect(view.show_notice)
         self.events.progress.connect(self.on_progress)
         self.events.updated.connect(self.on_updated)
         self.events.builds.connect(self.on_builds)
@@ -493,17 +526,507 @@ class Controller(QObject):
             card._presented_rect = None
             card.update()
         self.companion.history()
-        failed = [name for key, name in ((self.visibility_key, "F8"), (self.feedback_key, "F9"))
-                  if not key.register(name)]
-        self.view.hotkey_hint.setToolTip("Ctrl+Alt+" + " / ".join(failed) + " 被占用" if failed else
-                                       "Ctrl+Alt+F8 显隐提示　Ctrl+Alt+F9 本地标题反馈")
-        if not self.hotkey.register(self.settings.get("hotkey")):
-            self.view.hotkey_hint.setText(f'{self.settings.get("hotkey")} 不可用，请在设置中更换')
-        else:
-            self.view.hotkey_hint.setText(self.view.shortcut_text())
+        self.companion.render()
+        enabled = opts["report_enabled"] and not self.offline
+        if not enabled:
+            if self.match_request:
+                self.report_status.record("disabled", flush=False)
+            self.cancel_report_input()
+            self.draft_intent = self.countdown = None
+            self.draft_notice.hide()
+            self.report_request = None
+            self.match_request = None
+            self.match_notice.hide()
+        self.shortcut_scope = None
+        self.companion.draft.configure_report(enabled, True, opts["report_games"])
+        self.sync_shortcuts()
+
+    def draft_foreground(self):
+        return self.view.isActiveWindow() or win.is_foreground(win.find_client_window())
+
+    def game_foreground(self):
+        hwnd = win.find_game_window()
+        return bool(hwnd and win.is_foreground(hwnd) and self.effective_hex())
+
+    def sync_shortcuts(self, game_active=None):
+        # RegisterHotKey reserves a combination system-wide. Release it on
+        # Alt+Tab so the browser retains F6. Tab itself is never registered.
+        if game_active is None:
+            game_active = self.game_foreground()
+        draft = (not self.offline and self.view.options["report_enabled"]
+                 and draft_chat.selecting(self.state) and self.draft_foreground())
+        scope = "draft" if draft else "game" if game_active and not self.offline else "idle"
+        in_match = (scope == "game" and self.pure_mode and not self.offline
+                    and self.view.options["report_enabled"] and match_chat.playing(self.state))
+        if self.shortcut_scope == scope and self.match_scope == in_match:
+            return
+        self.shortcut_scope = scope
+        self.match_scope, self.match_registered = in_match, False
+        self.draft_registered = False
+        if scope != "draft":
+            self.draft_notice.hide()
+            cancelled = draft_chat.selecting(self.state) and self.draft_intent and not self.draft_intent.failed
+            if cancelled:
+                self.draft_intent = None
+            if cancelled or self.report_request is not None:
+                self.report_request = None
+                self.companion.draft.report_feedback("已离开选人窗口，停止本次简报。")
+        if not in_match:
+            if self.match_request:
+                self.report_status.record("foreground_lost", flush=False)
+            self.cancel_report_input()
+            self.match_request = None
+            self.countdown = None
+            self.match_notice.hide()
+        self.guide_timer.stop()
+        for key in self.shortcuts:
+            key.unregister()
+        hint = self.view.shortcut_text()
+        tooltip = "F6 发送战绩简报到己方队聊　按住 Tab 查看本局速览"
+        if scope != "game":
+            self.detail.hide()
+        if scope == "draft":
+            registered = self.draft_registered = self.report_key.register(draft_chat.KEY)
+            self.companion.draft.set_report_shortcut(registered)
+            hint = "F6 发队聊 · 全队可见" if registered else "F6 被占用，请点发送按钮"
+            if registered:
+                self.guide_timer.start()
+            else:
+                self.draft_feedback("F6 被占用，请在助手的「选人搭配」点发送到队聊")
+        elif scope == "game":
+            if in_match:
+                self.match_registered = self.match_key.register(draft_chat.KEY)
+                if not self.match_registered:
+                    self.match_request = None
+                    self.report_status.record("hotkey_conflict")
+                    hint = "F6 被占用，局内简报不可用"
+                    tooltip = hint + "。" + tooltip
+                    self.match_feedback(hint, 5000)
+            # The scoreboard works independently of the F6 setting or a conflict.
+            self.guide_timer.start()
+        self.view.hotkey_hint.setToolTip(tooltip)
+        self.view.hotkey_hint.setText(hint)
+
+    def poll_guide_keys(self):
+        if self.stop.is_set():
+            return
+        if self.shortcut_scope == "draft":
+            if not self.draft_foreground():
+                self.sync_shortcuts()
+            elif self.draft_intent and HotkeyFilter._down(0x1B):
+                self.draft_intent = self.report_request = None
+                self.draft_feedback("已取消后续简报和开局补发")
+            else:
+                self.report_key.poll_guide()
+            return
+        if self.shortcut_scope != "game":
+            return
+        if not self.game_foreground():
+            self.sync_shortcuts(False)
+            return
+        if self.match_registered:
+            enter = 0x0D not in self.report_held_keys() and HotkeyFilter._down(0x0D)
+            self.chat_guard.poll(self.state.game_id, enter, HotkeyFilter._down(0x1B))
+            self.match_key.poll_guide()
+        if self.draft_intent and (self.chat_guard.editing or HotkeyFilter._down(0x1B)):
+            self.draft_intent = None
+            self.match_feedback("已取消开局补发")
+        if self.match_request and (self.chat_guard.editing or self.report_input_busy()):
+            self.cancel_report_input()
+            self.match_request = self.countdown = None
+            self.match_feedback("已取消本次队伍简报，请检查并关闭聊天框")
+        self.sync_tab()
+
+    def sync_rounds(self):
+        tracker = getattr(self, "rounds", None)
+        if tracker is None:
+            return
+        pages = self.companion
+        j = pages.j
+        if (j.key and self.state.in_game and self.state.is_hex
+                and j.key == (self.state.game_root, self.state.game_id) and j.hero == self.active_hero):
+            tracker.sync(j.key, j.hero, j.picks, pages.context(j.hero)[0])
+            return tracker
+        if not j.key or not self.state.in_game or (self.state.connected and self.state.queue_id is not None):
+            tracker.reset()
+        return None
+
+    def sync_tab(self):
+        # Passive state only. Keep Tab available to the game's own scoreboard.
+        if (self.shortcut_scope != "game" or self.offline or not self.pure_mode
+                or self.paused or self.overlays_hidden or self.stop.is_set()
+                or not self.state.in_game or not self.active_hero or not self.effective_hex()
+                or not HotkeyFilter._down(0x09)
+                or any(HotkeyFilter._down(k) for k in (0x12, 0x11, 0x10, 0x5B, 0x5C, 0x1B))):
+            if self.detail.isVisible():
+                self.detail.hide()
+            return
+        hwnd = win.find_game_window()
+        rect = win.client_rect(hwnd) if hwnd and win.is_foreground(hwnd) else None
+        if not rect:
+            self.detail.hide()
+            return
+        tracker = self.sync_rounds()
+        picks, qualities = (tracker.picks, tracker.qualities) if tracker else ((), None)
+        overlays = (*self.cards, self.shop_overlay, self.shop_overlay.destiny_list, self.destiny_hint)
+        blocked = [w._presented_rect for w in overlays if w and w.isVisible() and w._presented_rect]
+        self.detail.present(self.store, self.active_hero, rect, picks, qualities, blocked=blocked)
+        if not win.is_foreground(hwnd) or win.client_rect(hwnd) != rect or not HotkeyFilter._down(0x09):
+            self.detail.hide()
+
+    def report_hotkey(self):
+        if self.draft_registered and self.shortcut_scope == "draft" and self.draft_foreground():
+            self.send_draft_report(hotkey=True)
+
+    def draft_feedback(self, message, busy=False):
+        self.companion.draft.report_feedback(message, busy)
+        self.view.show_notice(message)
+        if self.shortcut_scope == "draft" and not self.overlays_hidden:
+            self.draft_notice.present(message, win.find_client_window(), 12000 if busy else 4000)
+
+    def watch_report(self, state):
+        if state is not self.state:
+            return
+        self.draft_received_at = time.monotonic() if state.phase == "ChampSelect" else None
+        self.sync_draft_rates()
+        if self.draft_intent and not self.draft_intent.observe(state, time.monotonic()):
+            if self.draft_intent.request is None and not self.draft_intent.failed and draft_chat.selecting(state):
+                self.report_status.record("draft_changed")
+                self.draft_feedback("选人房间或阵容已变化，请确认后再按 F6")
+            self.draft_intent = None
+        self.sync_shortcuts()
+        if self.report_request and not draft_chat.same_team(self.report_request, state):
+            self.report_request = None
+            self.companion.draft.report_feedback("")
+        intent = self.draft_intent
+        if (intent and self.shortcut_scope == "draft" and not intent.failed
+                and intent.request is None and self.report_request is None):
+            if draft_chat.ready(state):
+                self.send_draft_report(hotkey=True)
+            elif time.monotonic() >= intent.wait_until:
+                self.report_status.record("draft_expired", seats=len(intent.seats))
+                intent.failed = True
+                if intent.seats and state.game_id.isdecimal():
+                    self.draft_feedback("选人队聊未就绪，开局核实后将补发一次")
+                else:
+                    self.draft_intent = None
+                    self.draft_feedback("暂时无法核实本局队伍，未发送。请稍后再按 F6")
+        if not draft_chat.ready(state):
+            self.report_cooldown = 0.0
+        if not match_chat.playing(state):
+            self.match_cooldown = 0.
+        if self.match_request and not match_chat.same_game(self.match_request.state, state):
+            self.report_status.record("roster_changed", flush=False)
+            self.cancel_report_input()
+            self.match_request = self.countdown = None
+            self.match_notice.hide()
+
+    def report_held_keys(self):
+        held = getattr(self.input_job, "held_vks", ())
+        return held if isinstance(held, frozenset) else ()
+
+    def report_input_busy(self):
+        held = self.report_held_keys()
+        return match_chat.busy(ignore=held) if held else match_chat.busy()
+
+    def match_feedback(self, message, duration=4500):
+        self.view.show_notice(message)
+        if not self.overlays_hidden and self.game_foreground():
+            self.match_notice.present(message, win.find_game_window(), duration)
+
+    def match_active(self, request):
+        with self.state_lock:
+            now = time.monotonic()
+            return (self.match_request is request and self.match_registered and not self.stop.is_set()
+                    and now < request.deadline and now - self.observed_at <= 2.5
+                    and match_chat.same_game(request.state, self.observed_state or self.state)
+                    and win.foreground_window() == request.target[0])
+
+    def send_match_report(self, *, automatic=False):
+        if (not self.match_registered or self.offline or not self.view.options["report_enabled"]
+                or self.match_request is not None or self.stop.is_set() or not self.game_foreground()):
+            return
+        limit = self.view.options["report_games"]
+        if automatic:
+            intent = self.draft_intent
+            if not intent or not intent.may_submit(self.state, time.monotonic()):
+                return
+            limit = intent.limit
+        self.draft_intent = None  # A cancelled or rejected submission is final.
+        self.report_status.record("automatic" if automatic else "manual",
+                                  seats=len(self.state.match_seats), flush=False)
+        if self.restore_job is not None:
+            self.report_status.record("restore_pending")
+            self.match_feedback("正在恢复剪贴板，请稍后再按 F6")
+            return
+        if time.monotonic() < self.match_cooldown:
+            self.report_status.record("cooldown")
+            self.match_feedback("刚尝试过发送，10 秒内不会重复操作")
+            return
+        if not match_chat.ready(self.state):
+            self.report_status.record("roster_unavailable")
+            self.match_feedback(match_chat.NO_TEAM)
+            return
+        if self.chat_guard.editing:
+            self.report_status.record("chat_open")
+            self.match_feedback("聊天框可能仍在编辑，关闭后再按 F6")
+            return
+        target = match_chat.game_target()
+        if not target:
+            self.report_status.record("window_unverified")
+            self.match_feedback("无法核实游戏窗口，请保持游戏在前台再按 F6")
+            return
+        if match_chat.busy() or self.last_offer_time or self.last_shop_time:
+            self.report_status.record("busy")
+            self.match_feedback("请关闭聊天框、商店和选卡界面，回到游戏主画面再按 F6")
+            return
+        req = match_chat.Request(replace(self.state), target, time.monotonic()+12, limit, automatic)
+        with self.state_lock:
+            client = self.report_client
+            self.match_request = req
+        self.report_status.record("query")
+        self.match_feedback("选人未发出，正在准备开局补发 · Esc 取消" if automatic else
+                            "F6 已收到，正在核对己方战绩，请勿打字或复制 · Esc 取消", 12000)
+
+        def work():
+            try:
+                result = match_chat.prepare(req.state, self.store, req.limit, client,
+                                            lambda: self.match_active(req))
+            except Exception:
+                result = draft_chat.Result("本次战绩查询失败，未发送简报")
+            if not self.stop.is_set():
+                self.events.match_result.emit((req, result))
+
+        threading.Thread(target=work, name="match-report", daemon=True).start()
+
+    def on_match_report(self, packet):
+        req, result = packet
+        if self.match_request is not req or self.stop.is_set() or self.countdown or self.input_job:
+            return
+        if req.automatic and result.text:
+            if (not self.match_active(req) or not self.opening_ready() or match_chat.busy()
+                    or self.chat_guard.editing or self.last_shop_time or self.last_offer_time):
+                self.match_request = None
+                self.report_status.record("input_blocked")
+                self.match_feedback("本次补发已取消，可按 F6 手动发送")
+                return
+            # Give the player a full three seconds after the stats are available.
+            now = time.monotonic()
+            req = self.match_request = replace(req, deadline=now+5)
+            self.countdown = (req, result, now+3)
+            self.report_status.record("warning", valid=result.valid_count)
+            self.match_feedback("3 秒后补发至己方队聊，请勿打字或复制 · Esc 取消", 5500)
+            return
+        self.finish_match_report(req, result)
+
+    def opening_ready(self):
+        live = self.companion.live
+        seconds = live.get("game_time")
+        return (not self.paused and not self.overlays_hidden and not self.detail.isVisible()
+                and self.companion.j.key == (self.state.game_root, self.state.game_id)
+                and time.monotonic() - self.companion.last_live <= 3
+                and type(seconds) is int and 1 <= seconds <= 60
+                and match_chat._verified_team(self.state, live))
+
+    def poll_opening_report(self):
+        if self.countdown:
+            req, result, at = self.countdown
+            if self.match_request is not req:
+                self.countdown = None
+            elif time.monotonic() >= at:
+                self.countdown = None
+                self.finish_match_report(req, result)
+            return
+        intent = self.draft_intent
+        if (not intent or not self.match_registered or not self.game_foreground()
+                or not intent.may_submit(self.state, time.monotonic())):
+            return
+        if self.chat_guard.editing or HotkeyFilter._down(0x1B):
+            self.draft_intent = None
+            self.match_feedback("已取消开局补发")
+            return
+        if (match_chat.ready(self.state) and self.opening_ready() and not self.last_shop_time
+                and not self.last_offer_time and not match_chat.busy() and self.report_client is not None):
+            self.send_match_report(automatic=True)
+
+    def finish_match_report(self, req, result):
+        if not result.text:
+            self.match_request = None
+            code = {match_chat.NO_TEAM: "live_mismatch", match_chat.NO_STATS: "no_history",
+                    match_chat.STALE: "expired"}.get(result.status, "query_failed")
+            self.report_status.record(code)
+            self.match_feedback(result.status)
+            return
+        if not self.input_allowed(req):
+            self.match_request = None
+            self.report_status.record("input_blocked")
+            self.match_feedback(match_chat.STALE)
+            return
+        # A slow but still valid lookup must not leave the chat half-filled.
+        # Retain the original deadline for automatic submissions and warnings.
+        if not req.automatic:
+            req = self.match_request = replace(req, deadline=time.monotonic() + 2)
+        self.report_status.record("prepared", valid=result.valid_count, flush=False)
+        try:
+            self.input_job = match_chat.submit(req, result.text, lambda: self.input_allowed(req),
+                                               int(self.view.winId()))
+        except Exception:
+            self.match_request = None
+            self.report_status.record("invalid_format")
+            self.match_feedback("简报格式异常，本次未输入")
+            return
+        self.step_report_input()
+
+    def input_allowed(self, req):
+        return (self.match_active(req) and not self.chat_guard.editing
+                and not self.last_shop_time and not self.last_offer_time and not self.detail.isVisible()
+                and self.view.options["report_enabled"] and not self.offline
+                and (not req.automatic or (self.opening_ready() and self.match_notice.isVisible())))
+
+    def step_report_input(self):
+        job = self.input_job
+        if not job:
+            return
+        try:
+            stage = getattr(job, "stage", None)
+            step = job.advance()
+        except Exception:
+            job.cancel()
+            step = match_chat.Outcome("无法确认键盘输入，请查看队聊。不会自动重发", True, "input_error")
+        if type(step) is int:
+            if not self.report_held_keys():
+                self.report_status.record(stage, flush=False)
+            self.input_timer.start(step)
+            return
+        self.input_job = self.match_request = None
+        if step.attempted:
+            self.match_cooldown = time.monotonic() + 10
+        self.restore_job = job
+        self.report_status.record(step.code, flush=False)
+        self.restore_report_text()
+        if self.restore_job:
+            self.report_status.record("restore_pending")
+        self.match_feedback(step.message)
+
+    def cancel_report_input(self):
+        if self.input_job is None:
+            if self.match_request:
+                self.report_status.record("cancelled")
+            return
+        self.input_timer.stop()
+        job, self.input_job = self.input_job, None
+        outcome = job.cancel()
+        if outcome.attempted:
+            self.match_cooldown = time.monotonic() + 10
+        self.restore_job = job
+        self.report_status.record(outcome.code, flush=False)
+        self.restore_report_text()
+        if self.restore_job:
+            self.report_status.record("restore_pending")
+
+    def restore_report_text(self):
+        if self.restore_job is None:
+            return
+        clipboard_used = getattr(self.restore_job, "lease", None) is not None
+        if self.restore_job.restore():
+            self.restore_job = None
+            self.report_status.record("restored_or_replaced" if clipboard_used else "keys_released")
+
+    def sync_draft_rates(self):
+        # The visual layer is independent of report permissions, room and team size.
+        # Drop stale data even if client polling stalls before the loading screen.
+        if self.draft_rates is None:
+            return
+        if (self.paused or self.overlays_hidden or self.stop.is_set() or self.draft_received_at is None
+                or time.monotonic() - self.draft_received_at > 2
+                or (self.observed_state is not None and self.observed_state is not self.state)):
+            self.draft_rates.hide()
+            return
+        self.draft_rates.sync(self.state, self.companion.draft.ranks,
+                              manual=bool(self.settings.get("manual_mode")))
+
+    def send_draft_report(self, *, hotkey=False):
+        """The shortcut and the explicit team-chat button are the only triggers."""
+        # A distinct request even when a setting is toggled between two polls.
+        state = replace(self.state)
+        if (self.offline or not self.view.options["report_enabled"] or self.stop.is_set()
+                or not draft_chat.selecting(state) or self.report_request is not None):
+            return
+        if time.monotonic() < self.report_cooldown:
+            self.draft_feedback("刚尝试过发送，请稍后再发。")
+            return
+        limit = self.view.options["report_games"]
+        self.report_status.record("draft_key" if hotkey else "draft_button",
+                                  seats=len(state.draft_seats), flush=False)
+        if self.draft_rates is not None:
+            badges = self.draft_rates.badges
+            self.report_status.record("rates_visible" if badges and self.draft_rates.isVisible() else
+                                      "rates_hidden" if state.draft_slots else "rates_empty", flush=False)
+        if hotkey and self.no_replay != match_key(state) and state.game_id and self.pure_mode:
+            if not self.draft_intent or self.draft_intent.failed:
+                self.draft_intent = DraftIntent(state, limit, time.monotonic())
+            limit = self.draft_intent.limit
+        if not draft_chat.ready(state):
+            wait = "队聊" if not state.draft_room else "己方阵容"
+            self.report_status.record(state.draft_issue or ("draft_wait_room" if not state.draft_room
+                                                            else "draft_wait_seats"),
+                                      seats=len(state.draft_seats))
+            if self.draft_intent:
+                self.draft_feedback(f"已收到 F6，正在等待本局{wait}就绪…", busy=True)
+            else:
+                self.draft_feedback(f"本局{wait}尚未就绪，请稍后再按 F6")
+            return
+        if self.draft_intent:
+            self.draft_intent.request = state
+        self.report_request = state
+        self.report_status.record("draft_current" if state.draft_flow_id else "draft_ready",
+                                  seats=len(state.draft_seats))
+        self.draft_feedback(f"正在核对己方 {len(state.draft_seats)} 人的海克斯匹配战绩…", busy=True)
+
+        def active():
+            with self.state_lock:
+                return (not self.stop.is_set() and self.report_request is state
+                        and draft_chat.same_team(state, self.observed_state or self.state))
+
+        def work():
+            try:
+                result = draft_chat.send_report(state, self.store, limit, active)
+            except Exception:
+                result = draft_chat.Result("未能确认简报发送结果，请查看本局队聊。", uncertain=True)
+            if not self.stop.is_set():
+                self.events.draft_result.emit((state, result))
+
+        threading.Thread(target=work, daemon=True, name="champ-select-report").start()
+
+    def on_draft_report(self, packet):
+        state, result = packet
+        if self.stop.is_set():
+            return
+        # The last read may finish after the loading screen started. Never
+        # treat a pending write as a failure just because the draft UI closed.
+        self.report_status.record(result.receipt or "draft_stopped", seats=len(state.draft_seats),
+                                  valid=result.valid_count)
+        intent = self.draft_intent
+        if intent and intent.request is state:
+            intent.request = None
+            intent.failed = not (result.text or result.uncertain)
+        if (result.text or result.uncertain) and match_key(state) == match_key(self.state):
+            self.no_replay = match_key(state)
+            self.draft_intent = None
+        if self.report_request is not state:
+            return
+        self.report_request = None
+        if result.text or result.uncertain:
+            self.report_cooldown = time.monotonic() + 5
+        if result.detail and result.roster == self.state.draft_seats:
+            self.companion.draft.set_report_detail(result.detail)
+        status = result.status
+        if self.draft_intent and self.draft_intent.failed:
+            status = "选人简报未发出，开局核实后将补发一次 · Esc 可取消"
+        self.draft_feedback(status)
 
     def notice(self, message):
-        self.view.footer.setText(message)
+        self.view.show_notice(message)
         if self.view.tray and not self.current_context:
             self.view.tray.showMessage("海克斯助手", message)
 
@@ -514,12 +1037,6 @@ class Controller(QObject):
         self.detail.hide()
         self.tick()
         self.show_status()
-
-    def save_feedback(self):
-        if self.current_context and self.last_offer_time and win.is_foreground(self.current_context.hwnd):
-            self.vision.request_feedback(self.current_context)
-        else:
-            self.notice("未识别到前台游戏候选，未保存图片。")
 
     def maintenance(self):
         def busy():
@@ -547,6 +1064,8 @@ class Controller(QObject):
                 observed = resolver.resolve(observed, win.find_game_window(), self.store.heroes())
                 with self.state_lock:
                     self.observed_state = observed
+                    self.observed_at = time.monotonic()
+                    self.report_client = client
                 self.events.game.emit(observed)
             except Exception:
                 self.events.error.emit("游戏状态读取失败，等待重新连接。")
@@ -583,9 +1102,14 @@ class Controller(QObject):
             if changed_match or state.phase == "ChampSelect":
                 self.late_shop_write = False
             if state.phase in SHOP_PHASES and state.is_hex:
-                self.view.shop.setText("商店配装 · 正在核对" if state.hero_id else "商店配装 · 等待本局英雄")
+                if self.pure_mode:
+                    self.view.shop.setText("按 P 打开商店查看出装参考" if state.hero_id else "选好英雄后可查看出装参考")
+                else:
+                    self.view.shop.setText("正在准备推荐出装" if state.hero_id else "选好英雄后自动推荐出装")
             elif state.phase in SHOP_PHASES:
-                self.view.shop.setText("商店配装 · 仅支持海克斯大乱斗")
+                self.view.shop.setText("商店提示 · 仅支持海克斯大乱斗" if self.pure_mode else "商店配装 · 仅支持海克斯大乱斗")
+            elif self.pure_mode:
+                self.view.shop.setText("海克斯大乱斗 · 按 P 查看出装参考")
         game_identity = (state.game_id, state.in_game, state.phase == "ChampSelect")
         if self.last_game_identity != game_identity:
             self.epoch += 1
@@ -616,11 +1140,12 @@ class Controller(QObject):
             self.startup_cleaned = True
             self.epoch += 1
             self.last_build_key = None
-            self.submit_cleanup()
-        elif state.connected and state.game_root and cleanup_phase(state) and not self.startup_cleaned:
+            if not self.pure_mode:
+                self.submit_cleanup()
+        elif not self.pure_mode and state.connected and state.game_root and cleanup_phase(state) and not self.startup_cleaned:
             self.startup_cleaned = True
             self.submit_cleanup()
-        if state.phase in SHOP_PHASES and state.is_hex:
+        if not self.pure_mode and state.phase in SHOP_PHASES and state.is_hex:
             self.cleanup_pending = False
             self.prepare_builds()
         if not self.checked_startup:
@@ -632,46 +1157,46 @@ class Controller(QObject):
         self.show_status()
 
     def show_status(self):
-        s = self.state
-        diagnostic = self.capture_diagnostic
+        s, diagnostic = self.state, self.capture_diagnostic
         active = self.current_context is not None or (s.in_game and self.effective_hex())
+        running = s.is_hex and s.phase in SHOP_PHASES
+        attention = False
+        detail = "按住 Tab 查看本局速览，按 P 打开商店查看出装。"
         if self.paused:
-            message = "识别已暂停"
-        elif getattr(self, "overlays_hidden", False):
-            message = "局内提示已隐藏 · Ctrl+Alt+F8 恢复"
-        elif active and diagnostic and not diagnostic.allowed and diagnostic.code != "TARGET_BACKGROUND":
-            message = "窗口采集 / 识别暂不可用"
+            message, detail = "识别已暂停", "点击「继续识别」恢复局内提示。"
+        elif self.overlays_hidden:
+            message, detail = "局内提示已隐藏", "可在托盘菜单点「隐藏 / 恢复局内提示」。"
+        elif active and diagnostic and not diagnostic.allowed and diagnostic.code not in (
+                "TARGET_BACKGROUND", "CAPTURE_WAITING_FRAMES"):
+            attention = True
+            message = "暂时看不到游戏画面"
+            detail = CAPTURE.get(diagnostic.code, "切回游戏，确认画面完整可见。仍无提示时，试试无边框或窗口化。")
+            if diagnostic.code == "OCR_UNAVAILABLE":
+                message = "暂时读不到卡名"
         elif active and not self.current_context:
-            message = "等待游戏窗口回到前台"
+            message = "切回游戏继续识别"
         elif active and not (diagnostic and diagnostic.allowed):
             message = "正在等待游戏画面"
         elif active:
-            message = "海克斯大乱斗 · 正在本地识别"
-        elif s.phase == "ChampSelect" and s.is_hex:
-            message = "选人阶段 · 已同步腾讯数据"
+            message = "对局中 · 识别已开启"
+            if borderless_status() in ("denied_by_system", "denied_by_user", "not_declared"):
+                detail += " Windows 可能在游戏窗口边缘显示黄色提示。"
+        elif running and s.phase == "ChampSelect":
+            message = "正在选人"
+            detail = ("选人界面自动显示己方和可用英雄的腾讯 101 胜率。" if self.pure_mode
+                      else "点击「选人搭配」查看阵容、备选英雄和核心强化。")
+        elif self.pure_mode and s.phase == "ChampSelect" and s.connected and s.queue_id is None and s.draft_slots:
+            message = "正在选人 · 模式未确认"
+            detail = ("切回选人界面查看英雄胜率。" if self.settings.get("manual_mode") else
+                      "若本局是海克斯大乱斗，请在「推荐说明」勾选「手动确认海克斯大乱斗」。")
         elif s.connected:
-            message = "等待海克斯大乱斗" if not s.is_hex else "已连接英雄联盟"
+            message = "已连接英雄联盟" if s.is_hex else "等待海克斯大乱斗"
+            if s.queue_id is not None and not s.is_hex:
+                detail = "当前模式不支持自动识别和商店提示。可随时查看英雄攻略。"
         else:
-            message = "等待英雄联盟客户端"
-        phases = {"None": "客户端大厅", "Lobby": "游戏房间", "Matchmaking": "匹配中", "ReadyCheck": "确认对局",
-                  "ChampSelect": "选择英雄", "GameStart": "游戏加载", "InProgress": "对局中", "Reconnect": "等待重连",
-                  "WaitingForStats": "正在结算", "EndOfGame": "对局结束", "Disconnected": "等待客户端"}
-        detail = s.error or f"{phases.get(s.phase, '客户端已连接')}。按 P 打开商店查看推荐出装。{self.settings.get('hotkey')} 查看英雄优选与加点。"
-        if s.connected and s.queue_id is not None and not s.is_hex:
-            detail = "当前模式不在海克斯大乱斗支持范围，自动识别和配装已停用。"
-        if diagnostic and active and not self.paused:
-            if not diagnostic.allowed and diagnostic.code != "TARGET_BACKGROUND":
-                detail = diagnostic.message
-            elif diagnostic.allowed and self.current_context:
-                detail = "已验证目标窗口画面 · " + detail
-            elif diagnostic.code == "TARGET_BACKGROUND":
-                detail = diagnostic.message + " · " + detail
-            if diagnostic.warnings:
-                detail += "\n" + "\n".join(diagnostic.warnings)
-            if diagnostic.allowed and borderless_status() in ("denied_by_system", "denied_by_user", "not_declared"):
-                detail += "\nWindows 未允许无边框采集，游戏边缘可能显示黄色提示。"
-        self.view.status.setText(message)
-        self.view.status_detail.setText(detail)
+            message = "等待游戏启动"
+            detail = "打开英雄联盟后自动连接。也可以先搜索英雄查看攻略。"
+        self.view.game_status(message, detail, running, attention)
 
     def on_capture_status(self, packet):
         identity, revision, status = packet
@@ -686,6 +1211,8 @@ class Controller(QObject):
         self.capture_diagnostic = status
         if not status.allowed:
             self.hide_cards()
+            if getattr(self, "destiny_hint", None):
+                self.cancel_destiny()
         self.show_status()
 
     def select_hero(self, hero_id, *, user_pick=True):
@@ -702,7 +1229,7 @@ class Controller(QObject):
             self.epoch += 1
             self.hide_cards()
         self.view.set_hero(selected)
-        if self.state.phase in SHOP_PHASES and self.state.is_hex:
+        if not self.pure_mode and self.state.phase in SHOP_PHASES and self.state.is_hex:
             self.build_retry_at = 0
             self.prepare_builds()
 
@@ -729,8 +1256,25 @@ class Controller(QObject):
         hwnd = win.find_game_window()
         rect = win.client_rect(hwnd) if hwnd else None
         foreground = hwnd and win.is_foreground(hwnd)
-        allowed = (not self.paused and not getattr(self, "overlays_hidden", False)
-                   and self.effective_hex() and foreground and rect)
+        game_active = bool(foreground and rect and self.effective_hex())
+        if getattr(self, "draft_rates", None) is not None:
+            self.sync_draft_rates()
+        self.sync_shortcuts(game_active)
+        if getattr(self, "restore_job", None) is not None:
+            self.restore_report_text()
+        if getattr(self, "match_request", None) and (not self.match_active(self.match_request)
+                or self.report_input_busy() or self.last_offer_time or self.last_shop_time):
+            self.cancel_report_input()
+            self.match_request = self.countdown = None
+            self.match_feedback("已取消本次队伍简报，请检查并关闭聊天框")
+        if getattr(self, "draft_intent", None) or getattr(self, "countdown", None):
+            self.poll_opening_report()
+        self.sync_rounds()
+        if not game_active or self.paused or self.overlays_hidden:
+            self.detail.hide()
+        allowed = not self.paused and not self.overlays_hidden and game_active
+        if not allowed and getattr(self, "destiny_hint", None):
+            self.cancel_destiny()
         if hwnd:
             self.cancel_update.set()
         if not allowed:
@@ -743,15 +1287,14 @@ class Controller(QObject):
                 self.show_status()
             self.vision.configure(None)
             self.hide_cards()
-            # The interactive detail panel is a companion foreground window.
-            self.detail.hide()
             return
         geometry = (rect.left, rect.top, rect.width, rect.height)
         ctx = FrameContext(self.session_id(), hwnd, geometry, self.active_hero, time.monotonic())
         changed = self.current_context is None or ctx.identity() != self.current_context.identity()
         if changed and self.current_context is not None:
             self.hide_cards()
-            self.detail.hide()
+            if self.destiny_hint:
+                self.cancel_destiny()
             self.capture_diagnostic = None
         self.current_context = ctx
         self.vision.configure(ctx)
@@ -762,6 +1305,90 @@ class Controller(QObject):
         if self.last_shop_time and time.monotonic() - self.last_shop_time > .5:
             self.shop_overlay.hide()
             self.last_shop_time = 0.0
+        if getattr(self, "destiny_hint", None):
+            self.sync_destiny(rect)
+
+    def cancel_destiny(self):
+        self.destiny_click.clear()
+        self.destiny_timer.stop()
+        self.destiny_hint.hide()
+        self.destiny_until = 0.
+
+    def destiny_target(self):
+        state, j = self.state, self.companion.j
+        if (not state.in_game or not state.is_hex or not j.key or j.hero != self.active_hero
+                or j.key != (state.game_root, state.game_id)):
+            return None
+        return self.companion.generation, j.key, j.hero
+
+    def on_destiny_frame(self, packet):
+        ctx, card, gone = packet
+        current = self.current_context
+        if not current or current.identity() != ctx.identity():
+            return
+        if (not self.destiny_target() or self.paused or self.overlays_hidden or self.stop.is_set()
+                or not 0 <= time.monotonic() - ctx.captured_at <= .55
+                or win.foreground_window() != ctx.hwnd):
+            self.destiny_click.clear()
+            return
+        if card and self.destiny_inferred:
+            # The card returned: never keep an inferred shop hint for a reroll.
+            self.destiny_inferred = False
+        if self.companion.live.get("selection_field") or self.companion.j.automatic:
+            self.destiny_click.clear()
+            return
+        if self.destiny_click.frame(ctx, card, gone):
+            self.destiny_inferred = True
+        if self.destiny_click.card and not self.destiny_timer.isActive():
+            self.destiny_timer.start()
+            self.sample_destiny()
+
+    def sample_destiny(self):
+        ctx, click = self.current_context, self.destiny_click
+        if (not ctx or click.identity != ctx.identity() or self.paused or self.overlays_hidden
+                or self.stop.is_set() or win.foreground_window() != ctx.hwnd):
+            click.clear()
+        else:
+            down = win.left_button_down()
+            click.sample(time.monotonic(), down, win.cursor_pos() if down or click.button else None)
+        if not click.card:
+            self.destiny_timer.stop()
+
+    def sync_destiny(self, rect):
+        target = self.destiny_target()
+        if self.destiny_match != target:
+            self.cancel_destiny()
+            self.destiny_match = target
+            self.destiny_inferred = self.destiny_shown = False
+        if not target:
+            if self.last_shop_time:
+                self.shop_overlay.set_context()
+                self.destiny_hint.hide()
+            return
+        pages = self.companion
+        if pages.live.get("selection_field") or pages.j.automatic or DESTINY in pages.j.picks:
+            self.destiny_inferred = False
+        if self.last_shop_time:
+            # A late selection (including a correction) affects only the left list.
+            self.shop_overlay.set_context(selected=pages.j.picks, inferred=self.destiny_inferred)
+        if not self.destiny_inferred and DESTINY not in pages.j.picks:
+            self.destiny_hint.hide()
+            self.destiny_shown = False
+            return
+        now = time.monotonic()
+        if self.last_shop_time:
+            # Opening the shop replaces the short notice with the persistent list.
+            self.destiny_shown = True
+            self.destiny_hint.hide()
+        elif self.last_offer_time or (self.capture_diagnostic and not self.capture_diagnostic.allowed):
+            self.destiny_hint.hide()
+        elif not self.destiny_shown:
+            self.destiny_shown = True
+            self.destiny_until = now + 8.
+            self.destiny_hint.set_context(selected=pages.j.picks, inferred=self.destiny_inferred)
+            self.destiny_hint.present(self.store, self.active_hero, rect)
+        elif now >= self.destiny_until:
+            self.destiny_hint.hide()
 
     def on_shop_open(self, packet):
         identity, revision, ctx = packet
@@ -770,7 +1397,7 @@ class Controller(QObject):
                 or self.paused or not win.is_foreground(ctx.hwnd) or self.stop.is_set()):
             return
         # A saved manual preference is never evidence of this match's champion.
-        target = shop_target(self.state, self.manual_shop_pick)
+        target = shop_target(self.state, self.manual_shop_pick, read_only=self.pure_mode)
         rect = win.client_rect(ctx.hwnd)
         if (not target or target[2] != ctx.hero_id or ctx.hero_id != self.active_hero
                 or not rect or (rect.left, rect.top, rect.width, rect.height) != ctx.geometry
@@ -780,7 +1407,9 @@ class Controller(QObject):
         if not self.last_shop_time:
             self.hide_cards()
         self.last_shop_time = ctx.captured_at
-        if companion := getattr(self, "companion", None):
+        if getattr(self, "destiny_hint", None):
+            self.sync_destiny(rect)
+        elif companion := getattr(self, "companion", None):
             self.shop_overlay.set_context(*companion.context(ctx.hero_id))
         self.shop_overlay.present(self.store, ctx.hero_id, rect)
 
@@ -791,15 +1420,24 @@ class Controller(QObject):
         ctx, offer, revoked = payload
         current = self.current_context
         if (not current or current.identity() != ctx.identity() or time.monotonic() - ctx.captured_at > 2
-                or ctx.hero_id != self.active_hero or not win.is_foreground(ctx.hwnd) or self.paused):
+                or ctx.session_id != self.session_id() or ctx.hero_id != self.active_hero
+                or not win.is_foreground(ctx.hwnd) or self.paused):
             return
         rect = win.client_rect(ctx.hwnd)
         if not rect or (rect.left, rect.top, rect.width, rect.height) != ctx.geometry:
             return
         self.shop_overlay.hide()
+        if getattr(self, "destiny_hint", None):
+            self.destiny_hint.hide()
         self.last_shop_time = 0.0
-        present_offer(self.cards, self.store, self.active_hero, offer, revoked, rect, getattr(self, "companion", None))
+        present_offer(self.cards, self.store, self.active_hero, offer, revoked, rect,
+                      getattr(self, "companion", None), pure_mode=self.pure_mode)
+        if tracker := self.sync_rounds():
+            j = self.companion.j
+            tracker.offer(j.key, j.hero, offer, revoked=revoked)
         self.last_offer_time = time.monotonic()
+        if self.detail.isVisible():
+            self.sync_tab()
 
     def on_hidden(self, packet):
         identity, revision, revoked = packet
@@ -810,6 +1448,10 @@ class Controller(QObject):
         self.hide_cards(revoked)
 
     def hide_cards(self, revoked=None):
+        if getattr(self, "rounds", None) is not None:
+            self.rounds.hide()
+        if companion := getattr(self, "companion", None):
+            companion.withdraw_choices(revoked)
         if revoked is None:
             self.last_offer_time = 0.0
             self.last_shop_time = 0.0
@@ -826,23 +1468,9 @@ class Controller(QObject):
                     card.row.update(skill_priority=None, message="等待完整选项")
                 card.update()
 
-    def toggle_details(self):
-        if self.detail.isVisible():
-            self.detail.hide()
-            return
-        ctx = self.current_context
-        if not ctx or not win.is_foreground(ctx.hwnd):
-            return
-        self.companion.details()
-        rect = win.client_rect(ctx.hwnd)
-        if rect:
-            scale = max(.8, rect.height / 1080)
-            target = win.Rect(rect.left + int(24 * scale), rect.top + int(80 * scale), int(500 * scale), int(min(800 * scale, rect.height - 120 * scale)))
-            win.set_window_rect(int(self.detail.winId()), target)
-            self.detail.show()
-            win.set_window_rect(int(self.detail.winId()), target)
-
     def prepare_builds(self):
+        if self.pure_mode:
+            return
         pick = self.manual_shop_pick
         target = shop_target(self.state, pick)
         with self.state_lock:
@@ -878,6 +1506,8 @@ class Controller(QObject):
         threading.Thread(target=write, daemon=True, name="shop-config").start()
 
     def submit_cleanup(self):
+        if self.pure_mode:
+            return
         if not self.last_root or not cleanup_phase(self.state) or win.find_game_window():
             return
         if self.builds_busy:
@@ -936,21 +1566,21 @@ class Controller(QObject):
             return
         if status in ("written", "unchanged"):
             name = self.store.heroes().get(key[1], {}).get("name", key[1])
-            hint = "局内补写 · 原生列表可能需下次加载" if self.late_shop_write else "按 P → 配装方案 → 海克斯助手"
-            self.view.shop.setText(f'{name} · 已核对 {len(result.get("written", []))} 套配装文件\n{hint}')
+            hint = "中途启动，配装方案可能下局才显示" if self.late_shop_write else "按 P → 配装方案 → 海克斯助手"
+            self.view.shop.setText(f'{name} · 已备好 {len(result.get("written", []))} 套出装\n{hint}')
         elif status == "cleaned":
             self.last_build_key = None
             if self.state.phase == "ChampSelect" and not self.state.is_hex:
                 self.view.shop.setText("商店配装 · 仅支持海克斯大乱斗")
             else:
-                self.view.shop.setText("商店配装：上局自有方案已清理" if result.get("removed") else "商店配装：等待选人")
+                self.view.shop.setText("上局推荐出装已收起" if result.get("removed") else "选好英雄后自动推荐出装")
         else:
             self.view.shop.setText("商店配装：" + result.get("message", status or "未知状态"))
 
     def start_update(self, manual=False):
         started = time.monotonic()
         if self.offline:
-            self.view.update_status("offline", "离线模式已停用下载，正在使用本地数据。")
+            self.view.update_status("offline", "正在使用离线数据。")
             return
         if self.updating:
             return
@@ -958,14 +1588,14 @@ class Controller(QObject):
             current = self.observed_state or self.state
         if current.in_game or win.find_game_window():
             self.pending_update = True
-            self.view.update_status("queued", "数据更新已排队，对局结束后自动继续。")
+            self.view.update_status("queued", "腾讯 101 更新已排队，对局结束后自动继续。")
             return
         self.pending_update = False
         self.updating = True
         self.update_deadline = deadline = started + UPDATE_BUDGET
         self.cancel_update = request = threading.Event()
         priority = self.active_hero
-        self.view.update_status("checking", "正在检查腾讯 101，优先更新当前英雄，最长等待 30 秒。")
+        self.view.update_status("checking", "正在检查腾讯 101 数据，最多等待 30 秒。")
 
         def progress(event):
             self.events.progress.emit({**event, "request": request})
@@ -989,21 +1619,21 @@ class Controller(QObject):
             self.view.set_hero(self.active_hero)
         if key == "augment_rank":
             if status == "updated":
-                self.view.update_status("working", "已获取强化榜，正在同步基础资料。", 1)
+                self.view.update_status("working", "腾讯 101 强化榜已更新，正在更新英雄和装备。", 1)
             return
         if key == "icons":
-            text = "正在核对英雄、装备和强化图标"
+            text = "正在更新英雄、装备和强化图标"
             if total:
                 text += f"  {i}/{total}"
             done = 99
         elif key.startswith("hero_") and key != "hero_rank":
             hero = self.store.heroes().get(key[5:], {}).get("name", "英雄详情")
-            action = {"fetching": "正在更新", "updated": "已更新", "cached": "已核对", "error": "更新失败"}[status]
+            action = {"fetching": "正在更新", "updated": "已更新", "cached": "已是最新", "error": "更新失败"}[status]
             text = f"英雄详情  {i}/{total}   ·   {action}  {hero}"
             completed = i - int(status == "fetching")
             done = 4 + int(94 * completed / max(1, total))
         else:
-            name = {"heroes": "英雄名单", "augments": "强化字典", "items": "装备资料", "hero_rank": "英雄榜"}[key]
+            name = {"heroes": "英雄名单", "augments": "强化名称", "items": "装备资料", "hero_rank": "英雄榜"}[key]
             text = f"基础资料  {i}/{total}   ·   {name}"
             done = max(1, i - int(status == "fetching"))
         self.view.update_status("working", text, done)
@@ -1027,10 +1657,10 @@ class Controller(QObject):
             self.build_retry_at = 0
         if result.get("timed_out"):
             count, total = result.get("hero_count", 0), result.get("hero_total", 0)
-            detail = f"已核对 {count}/{total} 位英雄，" if total else ""
+            detail = f"已检查 {count}/{total} 位英雄，" if total else ""
             self.view.update_status("error", f"更新超时。{detail}已保留可用数据，点击重试可继续。")
         elif result.get("rate_limited"):
-            self.view.update_status("error", "腾讯 101 暂时限流，已保留进度，请稍后重试。")
+            self.view.update_status("error", "数据服务繁忙，已保留进度，请稍后再试。")
         elif result.get("cancelled"):
             self.pending_update = True
             self.view.update_status("queued", "对局中已暂停下载，结束后将从上次进度继续。")
@@ -1040,11 +1670,11 @@ class Controller(QObject):
             cached = result.get("hero_cached", 0)
             action = "英雄详情已是最新" if count and cached == count else "更新完成"
             seconds = f'   ·   {time.monotonic() - result["started"]:.1f} 秒' if "started" in result else ""
-            self.view.update_status("success", f"{action}   ·   统计日期  {date}   ·   已核对 {count} 位英雄{seconds}")
+            self.view.update_status("success", f"腾讯 101 {action}   ·   统计日期  {date}   ·   {count} 位英雄{seconds}")
         else:
             count = len(result.get("errors", []))
             text = "已有更新任务正在运行。" if result.get("busy") else (
-                f"{count} 项更新失败，已保留可用数据。请检查网络与目录写入权限后重试。")
+                f"{count} 项更新失败，已保留可用数据。请检查网络后重试。")
             self.view.update_status("error", text)
 
     def shutdown(self):
@@ -1057,7 +1687,25 @@ class Controller(QObject):
         self.epoch += 1
         self.current_context = None
         self.vision.configure(None)
-        for key in (self.hotkey, getattr(self, "visibility_key", None), getattr(self, "feedback_key", None)):
+        self.guide_timer.stop()
+        if getattr(self, "input_job", None):
+            self.cancel_report_input()
+        if getattr(self, "restore_job", None):
+            # Even on exit let queued paste events consume the temporary text first.
+            for _ in range(25):
+                self.restore_report_text()
+                if not self.restore_job:
+                    break
+                time.sleep(.04)
+        if getattr(self, "match_notice", None) is not None:
+            self.draft_intent = self.countdown = self.match_request = None
+            self.match_notice.hide()
+            self.draft_notice.hide()
+        if getattr(self, "draft_rates", None) is not None:
+            self.draft_rates.hide()
+        if getattr(self, "destiny_hint", None):
+            self.cancel_destiny()
+        for key in self.shortcuts:
             if key:
                 key.unregister()
                 if QApplication.instance() and isinstance(key, HotkeyFilter):
@@ -1067,6 +1715,6 @@ class Controller(QObject):
         self.hide_cards()
         self.detail.hide()
         # Exiting in a match intentionally leaves item sets until a safe startup.
-        if (not self.state.in_game and self.state.phase not in SHOP_PHASES and not win.find_game_window()
+        if (not self.pure_mode and not self.state.in_game and self.state.phase not in SHOP_PHASES and not win.find_game_window()
                 and self.last_root and not self.builds_busy):
             self.build_writer.cleanup(self.last_root)

@@ -4,17 +4,13 @@ from __future__ import annotations
 from collections import Counter
 from dataclasses import dataclass
 
+from .match_plan import (MatchPlanner, canonical, _AP, _AD, _ARMOR_PEN, _BOOTS, _MAGIC_PEN,
+                         _TEAR, _TRINKETS, _WOUNDS, fits_build)
 
-# A transformed item occupies its original place in a build. Do not ask for a
-# second tear item, second pair of boots or another quest ingredient.
-_TRANSFORMS = {"3040": "3003", "3042": "3004", "3121": "3119", "2530": "2526",
-               "2421": "2420", "3168": "3008", "3170": "3009", "3171": "3158",
-               "3172": "3006", "3173": "3111", "3174": "3047", "3175": "3020"}
-_BOOTS = frozenset("3006 3008 3009 3020 3047 3111 3158".split())
-_TRINKETS = frozenset({"3340", "3363", "3364", "2052"})
+
 _HYDRAS = ("3074", "3748", "6698")
-_EXCLUSIVE = (_BOOTS, {"3033", "3036", "6694", "3071"}, {"3135", "3137", "8010"},
-              {"3003", "3004", "3119", "2526"}, {"6673", "3053", "3156"},
+_EXCLUSIVE = (_BOOTS, _ARMOR_PEN, _MAGIC_PEN,
+              _TEAR, {"6673", "3053", "3156"},
               {"3078", "3100", "6662", "2510", "3508"})
 _QUESTS = {"1361": ("艾卡西亚", ("3068", "6664"), "223069"),
            "1156": ("巫师帽", ("3089", "3157"), "228002"),
@@ -22,14 +18,6 @@ _QUESTS = {"1361": ("艾卡西亚", ("3068", "6664"), "223069"),
 _UPGRADES = {"1152": "3084", "1318": "3157", "1320": "6676", "1336": "3031",
              "1379": "124011", "1996": "3057", "2140": "3074", "2143": "6610",
              "2157": "6333", "3150": "4646"}
-_HEAL = set("8 16 19 20 23 36 37 44 50 57 75 76 77 83 106 122 141 147 154 223 233 235 266 267 350 420 517 902".split())
-_SHIELD = set("40 43 61 99 117 147 223 350 412 427 497 888 902".split())
-_AP = set("1 3 4 7 8 9 13 17 25 26 27 28 30 34 38 43 45 50 55 60 61 63 68 69 74 76 82 84 85 90 99 101 103 105 112 115 127 131 134 136 142 143 147 161 163 245 268 517 518 711 800 805 876 887 893 910".split())
-_AD = set("2 5 6 11 15 18 21 22 23 24 29 39 41 51 56 58 62 64 67 80 86 91 92 104 107 114 119 120 121 122 126 133 141 157 164 166 200 202 203 221 222 233 234 235 236 238 240 246 254 266 360 420 429 498 523 555 777 799 804 875 895 901 904 950".split())
-
-
-def canonical(iid):
-    return _TRANSFORMS.get(iid, iid)
 
 
 @dataclass(frozen=True)
@@ -134,8 +122,9 @@ def _task(selected, owned, enemies):
         return remaining, f"{name}任务 · {len(needed)-len(remaining)}/{len(needed)}"
     if "1319" in selected and not owned.intersection((*aura, "223069")):
         return [aura[0]], "升级献祭 · 日炎或璀璨回响"
-    for aid in selected:
-        item = _UPGRADES.get(aid)
+    for aid, item in _UPGRADES.items():
+        if aid not in selected:
+            continue
         if not item or item in owned:
             continue
         if item == "3157" and "228002" in owned or item == "3074" and "226668" in owned:
@@ -148,31 +137,18 @@ def _task(selected, owned, enemies):
     return [], note
 
 
-def _counter(enemies, owned, plan):
-    if enemies & _HEAL and not owned.intersection({"3033", "3165", "3075", "3123", "3916", "3076"}):
-        if plan & {"3075", "3084", "3083", "2502", "6665"}:
-            return "敌方有回复 · 可选棘刺背心"
-        if plan & {"3089", "3118", "6653", "6655", "3504", "6617", "4005", "3135", "4645"}:
-            return "敌方有回复 · 可选湮灭宝珠"
-        return "敌方有回复 · 可选死刑宣告"
-    if len(enemies & _SHIELD) >= 2 and plan & {"6676", "6694", "6696", "6699", "3142"} and "6695" not in owned:
-        return "敌方多盾 · 可选巨蛇之牙"
-    if len(enemies & _AP) >= 3 and not owned.intersection({"1033", "3111", "3102", "3065", "2504", "3156", "4401"}):
-        return "敌方法伤偏多 · 可补抗魔斗篷"
-    if len(enemies & _AD) >= 3 and not owned.intersection({"1029", "3047", "3157", "3075", "3143", "3110"}):
-        return "敌方物伤偏多 · 可补布甲"
-    return ""
-
-
 class ShopAdvisor:
     """Reuse patch-specific data. Per-tick calculations only read small ID lists."""
     def __init__(self, store, hero_id, guide):
         self.items = store.items()
+        self.hero = hero_id
+        self.planner = MatchPlanner(store, self.items)
         self.recipes = _recipes(store, self.items)
         self.plans = [[canonical(item.id) for item in row] for _, row in guide.sets]
         self.start = [canonical(item.id) for item in guide.start]
         builds = store.hero_detail(hero_id).get("builds", {})
-        self.core = [canonical(str(i)) for r in builds.get("core", [])[:3] for i in r.get("items", [])]
+        self.cores = [tuple(canonical(i) for i in r.get("items", ())) for r in builds.get("core", [])[:3]]
+        self.core = list(dict.fromkeys(i for row in self.cores for i in row))
 
     def advise(self, live, selected):
         raw_gold = live.get("gold")
@@ -182,11 +158,12 @@ class ShopAdvisor:
         enemies = set(map(str, live.get("enemies", [])))
         selected = list(dict.fromkeys(map(str, [*selected, *live.get("augments", [])])))
         inventory = set(owned)
+        build = self.planner.evaluate(self.hero, selected, live)
         tasks, note = _task(selected, inventory, enemies)
         for _, needed, reward in _QUESTS.values():
             if reward in inventory:
                 inventory.update(needed)
-        if gold is None and not owned and not enemies and not note:
+        if gold is None and not owned and not enemies and not note and not (build.priority or build.counter):
             return None
 
         cache = {}
@@ -201,18 +178,70 @@ class ShopAdvisor:
             return self.items[iid]["price"] - rows[-1].cost if rows else 0
 
         def score(row):
-            return (len(set(row) & inventory), len(set(row) & set(tasks)),
-                    max((invested(iid) for iid in row), default=0))
+            gear = set(row)
+            return (len(gear & inventory), max((invested(i) for i in row), default=0),
+                    build.priority in gear, len(gear & set(tasks)))
 
         index = max(range(len(self.plans)), key=lambda n: score(self.plans[n]))
         plan = self.plans[index]
-        counter = _counter(enemies, inventory, set(plan))
         ordinary = list(dict.fromkeys([i for i in self.core if i in plan] + plan))
-        remaining = [i for i in ordinary if i not in inventory and steps(i)]
-        candidates = sorted(remaining, key=lambda i: (-invested(i), i in _BOOTS))
-        if tasks:
-            candidates = sorted(tasks, key=lambda i: -invested(i))
-        elif not inventory and gold is not None and gold <= 1500:
+        priority = build.priority
+        response = build.counter
+        covered = any(set(map(canonical, slots)) & _WOUNDS for slots in live.get("ally_items", ()))
+        counter = ""
+        if response:
+            counter = build.counter_reason + " · " + self.items[response]["name"]
+
+        def compatible(i):
+            if not i or i in inventory or not steps(i):
+                return False
+            if not fits_build(i, inventory, build.phase, invested(i) >= 800):
+                return False
+            tags = self.planner.stats.get(i, ())
+            if i != response and i not in tasks and not invested(i):
+                if build.damage == "ap" and "Damage" in tags and "SpellDamage" not in tags:
+                    return False
+                if build.damage == "ad" and "SpellDamage" in tags and "Damage" not in tags:
+                    return False
+            if i in _WOUNDS and covered and not invested(i):
+                return False
+            return True
+
+        remaining = [i for i in ordinary if compatible(i)]
+        remaining.sort(key=lambda i: (-invested(i), i in _BOOTS))
+        # A new card is not a reason to rebuild late. Continue a partly
+        # completed quest if there is room and an item already committed.
+        quest_started = any(a in selected and any(i in inventory for i in needed)
+                            for a, (_, needed, _) in _QUESTS.items())
+        if tasks and (len(tasks) > build.space or build.phase >= 2 and not quest_started):
+            tasks = [i for i in tasks if len(tasks) <= build.space and (i == priority or invested(i) >= 800)]
+            if not tasks:
+                note = "沿用成装 · 暂缓任务装"
+        tasks = sorted((i for i in tasks if compatible(i)), key=lambda i: -invested(i))
+        # If the player started a different viable core (e.g. Tear on
+        # Ryze), include its near-finished item in the comparison too.
+        invested_core = [i for i in self.core if invested(i) >= 1000 and compatible(i)]
+        # The full builds and three-item cores come from separate samples.
+        # Two purchases may match an AD core while all full builds are AP.
+        matched_core = [i for row in self.cores if len(inventory.intersection(row)) >= 2
+                        for i in row if compatible(i)]
+        choices = tasks + [priority] + matched_core + remaining + invested_core
+        if response and build.urgent:
+            choices.insert(0, response)
+        # Finish a substantial commitment before switching paths. An already
+        # combined component counts once even if shared by both builds.
+        if tasks and len(owned) >= 6 and not (response and build.urgent):
+            choices = tasks
+        candidates = list(dict.fromkeys(i for i in choices if compatible(i)))
+        committed = [i for i in candidates if invested(i) >= 1000]
+        if committed:
+            best = max(committed, key=invested)
+            if invested(best) - invested(candidates[0]) >= 800:
+                candidates = [best] + [i for i in candidates if i != best]
+        start = []
+        # With an explicit route, buy a component of that route instead
+        # of the baseline starter for a completely different build.
+        if not inventory and gold is not None and gold <= 1500 and build.phase < 2 and not (priority and selected):
             start = [i for i in self.start if steps(i) and steps(i)[-1].cost <= gold]
             candidates = sorted(start, key=lambda i: -steps(i)[-1].cost) + candidates
 
@@ -220,13 +249,43 @@ class ShopAdvisor:
         for iid in candidates:
             conflict = _conflict(iid, inventory, selected)
             if conflict:
-                name = self.items.get(conflict, {}).get("name", "")
-                other = self.items.get(iid, {}).get("name", "")
-                counter = f"已有{name} · 跳过{other}"
+                if not counter:
+                    name = self.items.get(conflict, {}).get("name", "")
+                    other = self.items.get(iid, {}).get("name", "")
+                    counter = f"已有{name} · 跳过{other}"
                 continue
-            if steps(iid):
-                target = iid
-                break
+            if len(owned) >= 6 and not any(s.used for s in steps(iid)):
+                continue
+            target = iid
+            break
+
+        if target and target == response:
+            note = build.counter_reason
+            counter = ""
+        elif target in start and tasks:
+            note = "出门后先做" + self.items[tasks[0]]["name"]
+        elif target in start and priority:
+            note = build.reason + " · 后续" + self.items[priority]["name"]
+        elif target and target not in tasks:
+            if target in committed and target != priority:
+                note = "已有散件 · 先合成这件"
+            elif target == priority and not note:
+                note = build.stage + " · " + build.reason
+            elif target in matched_core and not note:
+                note = "已有两件 · 补齐核心装"
+            elif note and tasks:
+                note = ""
+        if not counter:
+            for iid in remaining:
+                conflict = _conflict(iid, inventory, selected)
+                if conflict and conflict in self.items:
+                    counter = "已有" + self.items[conflict]["name"] + " · 跳过" + self.items[iid]["name"]
+                    break
+        if not target and len(owned) >= 6:
+            note, counter = "", "装备栏已满 · 先检查合成空间"
+        if target and target not in plan and target not in start:
+            matches = [n for n, row in enumerate(self.plans) if target in row]
+            index = max(matches, key=lambda n: score(self.plans[n]), default=-1)
         base = dict(owned=owned, gold=gold, plan=index, target=target, note=note, counter=counter)
         if not target or gold is None:
             return Advice(**base)

@@ -20,7 +20,7 @@ from pathlib import Path
 
 import requests
 
-from . import __version__
+from . import __version__, windows_version
 from .capture_status import Win32Probe
 
 API = "https://api.github.com/repos/SCP24317628/haikesi/releases/latest"
@@ -56,10 +56,15 @@ def version(value):
     return parts
 
 
+def _newer_stable(number):
+    """Only this installation may be an RC. Downloads must be stable releases."""
+    return version(number) + (0,) > windows_version(__version__)
+
+
 def append_log(directory: Path, event: str, number: str = __version__):
     """Only internal event codes and validated release numbers enter the local log."""
     try:
-        version(number)
+        windows_version(number)
         path = Path(directory) / "update.log"
         if event not in EVENTS or path.is_symlink() or path.is_junction():
             return
@@ -67,7 +72,7 @@ def append_log(directory: Path, event: str, number: str = __version__):
             return
         with path.open("a", encoding="utf-8") as out:
             out.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')}  v{number}  {EVENTS[event]}\n")
-    except (OSError, UpdateError):
+    except (OSError, ValueError):
         pass  # A read-only log must not block a request or mask its result.
 
 
@@ -80,7 +85,7 @@ def read_update_log(directory: Path, limit: int = 100) -> list[str]:
             stream.seek(max(0, os.fstat(stream.fileno()).st_size - 32000))
             lines = stream.read(32000).decode("utf-8", errors="replace").splitlines()
         return [line for line in lines if re.fullmatch(
-            r"[0-9-]{10} [0-9:]{8}  v[0-9]{1,5}(?:\.[0-9]{1,5}){2}  .+", line)
+            r"[0-9-]{10} [0-9:]{8}  v[0-9]{1,5}(?:\.[0-9]{1,5}){2}(?:-rc\.[1-9][0-9]{0,4})?  .+", line)
             and line.split("  ", 2)[-1] in EVENTS.values()][-limit:]
     except OSError:
         return []
@@ -100,7 +105,7 @@ class Release:
 
     @property
     def newer(self):
-        return version(self.number) > version(__version__)
+        return _newer_stable(self.number)
 
 
 def parse_release(data):
@@ -394,7 +399,7 @@ def _install(request):
         raise UpdateError("更新请求无效。") from exc
     if (type(pid) is not int or pid != os.getppid() or not isinstance(folder, str)
             or not FOLDER.fullmatch(folder) or not isinstance(digest, str)
-            or not re.fullmatch("[a-f0-9]{64}", digest) or version(number) <= version(__version__)):
+            or not re.fullmatch("[a-f0-9]{64}", digest) or not _newer_stable(number)):
         raise UpdateError("更新请求无效。")
     path = update_root() / folder / SETUP
     if (path.parent.is_junction() or path.resolve() != path

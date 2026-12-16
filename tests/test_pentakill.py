@@ -121,3 +121,14 @@ def test_visual_revocation_drops_entire_priority(store):
     present_offer(cards, store, "99", offer, (False,)*3, rect)
     assert cards[1].present.call_args.args[0]["pending"]
     assert not cards[2].present.call_args.args[0]["preferred"]
+
+
+@pytest.mark.parametrize("hero,key,misread", [
+    ("77", "W", "坚铁甲胃"), ("84", "R", "我流秘奥义！表里杀缭舌"),
+    ("126", "R", "墨丘利之炮/墨丘利之镇"), ("223", "Q", "巨舌鞭答")])
+def test_exact_champion_specific_ocr_variants_are_not_general_aliases(names, hero, key, misread):
+    matcher = OfferMatcher(names, hero)
+    titles = [misread if k == key else spell_names(hero)[k] for k in "QWER"]
+    assert resolve(matcher, titles) == IDS + ["3173"]
+    assert OfferMatcher(names, "99").exact(misread) is None
+    assert resolve(matcher, [misread, names["1048"], names["1058"]]) == [None, "1048", "1058"]

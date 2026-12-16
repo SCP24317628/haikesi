@@ -13,7 +13,7 @@ from PyInstaller.archive.readers import CArchiveReader
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from haikesi import __version__
+from haikesi import __version__, windows_version
 from scripts.check_archive import inspect_pe, RUNTIME, WINDOWS_DLLS, PRIVATE
 from scripts.check_packaged_startup import verify as check_startup
 from scripts.check_portable_matrix import launch, require, sha256
@@ -22,7 +22,7 @@ from scripts.check_portable_matrix import launch, require, sha256
 def check_embedded(exe, report):
     imports, binaries = set(), set()
     version = inspect_pe(exe.read_bytes(), True, imports)
-    require(version == __version__ + ".0", "wrong_file_version")
+    require(version == ".".join(map(str, windows_version(__version__))), "wrong_file_version")
     archive = CArchiveReader(str(exe))
     names = {key.replace("\\", "/").casefold(): key for key in archive.toc}
     require(len(names) == len(archive.toc), "duplicate_path")

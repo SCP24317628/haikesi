@@ -1,4 +1,4 @@
-"""Offline checks for the shared desktop and F7 hero guide."""
+"""Offline checks for the shared desktop and legacy hero guide."""
 import os
 from pathlib import Path
 import subprocess
@@ -58,23 +58,27 @@ if __name__ == "__main__":
     view = MainWindow(store, {"hotkey": "F12"})
     view.resize(900, 650)
     view.set_hero("50")
-    view.shop.setText("商店配装：3 套已写入\n游戏商店显示：待实测确认")
+    view.shop.setText("按 P 打开商店查看出装参考")
     view.show()
     overlay = DetailOverlay()
     overlay.sync_capture_mask = lambda: None
     overlay.resize(400, 554)
-    overlay.browser.setHtml(hero_html(store, "50"))
+    overlay.browser.setHtml(hero_html(store, "50", pure_mode=True))
     overlay.show()
     app.processEvents()
     assert (view.width(), view.height()) == (900, 650)
     assert view.hotkey_hint.width() >= view.hotkey_hint.sizeHint().width()
-    assert "F12" in view.hotkey_hint.text() and "P" in view.hotkey_hint.text()
+    assert all(word in view.hotkey_hint.text() for word in ("F6", "按住 Tab", "P"))
+    assert not any(word in view.hotkey_hint.text() for word in ("F12", "F7", "Ctrl"))
+    view.options["report_enabled"] = False
+    assert "F6" not in view.shortcut_text() and "按住 Tab" in view.shortcut_text()
     assert view.tabs.tabText(0) == "英雄优选与加点"
     assert view.tabs.tabText(0) in overlay.windowTitle()
-    assert "以游戏商店为准" in view.data_info.toPlainText()
+    assert all(word in view.data_info.toPlainText() for word in ("AramHex", "ARAMKit", "效果推断"))
     for browser in (view.details, overlay.browser):
-        assert "五杀摇滚" in browser.toPlainText() and "Q ＞ E ＞ W" in browser.toPlainText()
-        assert "助手建议" in browser.toPlainText() and "解脱之触" in browser.toPlainText()
-        assert "按 P 打开游戏商店" in browser.toPlainText()
-        assert "配装方案" in browser.toPlainText()
+        text = browser.toPlainText()
+        assert "五杀摇滚" in text and "结算持有胜率" in text and "69,429人次" in text
+        assert "助手建议" not in text and "Q ＞ E ＞ W" not in text and "解脱之触" in text
+        assert "命运之武器" in text and "首件传说装备" in text and "千变者贾修" in text
+        assert "按 P 打开游戏商店" in text and "配装方案" not in text
         assert browser.horizontalScrollBar().maximum() == 0

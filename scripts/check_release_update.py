@@ -121,7 +121,8 @@ def check(app, case, bundle, home):
         release.set()
         view.close()
         app.processEvents()
-        app.removeNativeEventFilter(controller.hotkey)
+        for key in controller.shortcuts:
+            app.removeNativeEventFilter(key)
         view.deleteLater()
 
 

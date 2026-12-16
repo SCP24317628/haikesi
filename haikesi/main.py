@@ -10,7 +10,7 @@ import tempfile
 import time
 from pathlib import Path
 
-from . import __version__
+from . import APP_TITLE, __version__
 
 MODEL_HASHES = {
     "PP-OCRv6_det_small.onnx": "090f04abcd9d9a7498bc4ebf677e4cb9bdce1fe4197ddb7e529f1ef44e1ff94f",
@@ -23,13 +23,13 @@ def _qt():
     from PySide6.QtCore import Qt
     from PySide6.QtGui import QGuiApplication, QFontDatabase, QFont, QIcon
     from PySide6.QtWidgets import QApplication
-    from .app import STYLE
+    from .theme import STYLE
     from .runtime import resources
     # Qt 6 enables per-monitor-v2 awareness before creating its native windows.
     QGuiApplication.setHighDpiScaleFactorRoundingPolicy(Qt.HighDpiScaleFactorRoundingPolicy.PassThrough)
     application = QApplication.instance() or QApplication(["Haikesi"])
     application.setApplicationName("Haikesi")
-    application.setApplicationDisplayName(f"海克斯助手 · 纯净版  {__version__}")
+    application.setApplicationDisplayName(APP_TITLE)
     application.setApplicationVersion(__version__)
     application.setOrganizationName("HaikesiPure")
     application.setWindowIcon(QIcon(str(resources() / "haikesi.ico")))
@@ -66,6 +66,8 @@ def _block_network() -> dict:
 def _snapshot_check(store, resource_dir: Path) -> dict:
     from PIL import Image
     from .pentakill import priority_for, spell_names
+    from .recommendation import recommend
+    from .aramhex import pentakill_stats
     root = resource_dir / "tencent"
     manifest = json.loads((root / "snapshot_manifest.json").read_text(encoding="utf-8"))
     if manifest.get("complete") is not True:
@@ -109,7 +111,16 @@ def _snapshot_check(store, resource_dir: Path) -> dict:
               or priorities[hero_id] != {"order": order, "reason": reason}):
             raise ValueError("五杀乐队建议缺失或无效：" + hero_id)
         ranks = {key: rank for rank, key in enumerate(order, 1)}
+        stats = pentakill_stats(hero_id)
         for ids, keys in offers:
+            current = recommend(store, hero_id, ids, pure_mode=True)
+            if (len(current) != len(keys) or any(
+                    row.get("skill_key") != key or row.get("skill_name") != names[key]
+                    or row.get("preferred") or row.get("skill_priority")
+                    or row.get("holder_stats") != stats.get(key)
+                    for row, key in zip(current, keys))):
+                raise ValueError("五杀乐队专项统计与当前英雄技能不符：" + hero_id)
+            # Keep the original offline editorial table integrity check as well.
             rows = store.recommend(hero_id, ids)
             preferred = [row.get("skill_key") for row in rows if row["preferred"]]
             if len(rows) != len(keys) or preferred != list(order[:1]):
@@ -179,19 +190,21 @@ def _ocr_check(resource_dir: Path, store, directory: Path) -> dict:
         offer = recognizer.scan(np.asarray(scene)[:, :, ::-1].copy())
         if not offer or offer.slots != ids:
             raise ValueError("合成标题与识别结果不符：" + "、".join(titles))
-        return store.recommend(hero_id, offer.slots)
+        from .recommendation import recommend
+        return recommend(store, hero_id, offer.slots, pure_mode=True)
 
     titles = ("W技能", "透光奇点", "Q - 光之束缚")
     skill_ids = ["3171", "3172", "3170"]
     rows = replay("99", titles, skill_ids)
-    best = [pick_text(row)[0] for row in rows if row["preferred"]]
-    if best != ["E"]:
-        raise ValueError("拉克丝五杀摇滚合成卡片未标出 E")
+    keys = [pick_text(row)[0] for row in rows]
+    if keys != ["W", "E", "Q"] or any(r["preferred"] or not r.get("holder_stats")
+                                       or "持有胜率" not in pick_text(r)[2] for r in rows):
+        raise ValueError("五杀摇滚的键位或该英雄专项统计有误")
     cards = replay("39", ("无限循环往复", "最终形态", "艾卡西亚的陷落"), ["1388", "1344", "1361"])
-    if not all(pick_text(row)[0] for row in cards) or sum(row["preferred"] for row in cards) != 1:
-        raise ValueError("艾瑞莉娅合成卡片缺少评级或唯一首选")
+    if not all(pick_text(row)[0] for row in cards) or any(r["preferred"] for r in cards):
+        raise ValueError("艾瑞莉娅合成卡片缺少评级或误标首选")
     return {"models": len(MODEL_HASHES), "blank_image_lines": len(blanks), "synthetic_title": target,
-            "pentakill": {"synthetic_titles": titles, "recognized_ids": skill_ids, "preferred": best[0]},
+            "pentakill": {"synthetic_titles": titles, "recognized_ids": skill_ids, "skills": keys, "preferred": None},
             "irelia": [{k: row[k] for k in ("id", "name", "tier", "rank", "preferred")} for row in cards],
             "recognized": text, "confidence": confidence, "elapsed_seconds": round(time.perf_counter() - started, 3),
             "gameplay_validation": False}
@@ -274,12 +287,16 @@ def diagnostics(report_path: Path | None, screenshot_path: Path | None, verify_f
             # window capture, game discovery or update workers.
             from .companion import Companion
             from .game import GameState
-            from .app import DetailOverlay
+            from .tab_panel import TabPanel
             from PySide6.QtCore import QObject
             host = QObject(view)
             host.store, host.view, host.directory = store, view, directory
-            host.state, host.detail = GameState(), DetailOverlay()
+            host.settings = view.settings
+            host.pure_mode = True
+            host.state, host.detail = GameState(), TabPanel()
             pages = Companion(host)
+            # Keep a fixed logical size for the packaged display-scale checks.
+            view.resize(1120, 760)
             view.set_hero("157" if "157" in store.heroes() else next(iter(store.heroes()), None))
             view.status.setText("离线界面自检 · 未连接游戏")
             view.status_detail.setText("此画面仅验证离线数据与界面加载，不代表游戏识别或商店实测。")
@@ -299,11 +316,190 @@ def diagnostics(report_path: Path | None, screenshot_path: Path | None, verify_f
             report["checks"]["qt"] = {"width": picture.width(), "height": picture.height(), "rendered": True,
                                        "chinese_glyph_available": True}
             if report_path:
+                from .app import SettingsDialog
+                from .maintenance import MaintenanceDialog
+                help_page = MaintenanceDialog(view, store, directory, view.settings, lambda: False, lambda: None, offline=True)
+                prefs = SettingsDialog(view.settings, view)
+                for window in (help_page, prefs):
+                    window.show()
+                    app.processEvents()
+                    if window.grab().isNull():
+                        raise ValueError("帮助或设置窗口渲染失败")
+                    window.close()
+                view.set_hero(None)
+                app.processEvents()
+                if not view.lobby.isVisible() or view.lobby.grab().isNull():
+                    raise ValueError("英雄首页渲染失败")
+                view.set_hero("157" if "157" in store.heroes() else next(iter(store.heroes()), None))
+                from PySide6.QtCore import Qt
+                queries = {"女警": "51", "青钢影": "164", "卡密尔": "164", "女枪": "21", "nvjing": "51"}
+                for query, hero_id in queries.items():
+                    view.hero.suggest(query)
+                    pages.draft.search.setText(query)
+                    first = view.hero.results.index(0, 0).data(Qt.ItemDataRole.UserRole)
+                    if first != hero_id or pages.draft.preview_id != hero_id:
+                        raise ValueError(f"英雄搜索结果不一致，关键词为{query}")
+                pages.draft.search.clear()
+                from .quickplay import quickplay
+                from .draft_chat import chat_line, format_report
+                from .draft_stats import Stats
+                from .game import DraftSeat, DraftSlots
+                from .draft_overlay import draft_rates, draw_rates
+                from PySide6.QtGui import QImage, QPainter
+                team = ["51", "22", "21", "99", "40"]
+                bench = ["711", "523", "32", "34", "3", "11"]
+                example = GameState(connected=True, phase="ChampSelect", is_hex=True, game_id="demo",
+                                    hero_id="51", team_ids=team, queue_id=2400, draft_room="demo",
+                                    draft_seats=tuple(DraftSeat(i+5, h) for i, h in enumerate(team)),
+                                    bench_ids=bench, draft_slots=DraftSlots(tuple(team), tuple(bench)))
+                pages.draft.refresh(example)
+                badges = draft_rates(example, pages.draft.ranks)
+                if ([b.hero for b in badges] != team + example.bench_ids
+                        or any(not b.rate.endswith("%") for b in badges)):
+                    raise ValueError("选人胜率与英雄栏不匹配")
+                canvas = QImage(1280, 720, QImage.Format.Format_ARGB32_Premultiplied)
+                canvas.fill(Qt.GlobalColor.transparent)
+                with QPainter(canvas) as painter:
+                    draw_rates(painter, badges, 1280, 720)
+                if not all(canvas.pixelColor(b.bounds().center().toPoint()).alpha() for b in badges):
+                    raise ValueError("选人胜率显示异常")
+                report["checks"]["draft_rates"] = {"team": len(team), "bench": len(example.bench_ids),
+                                                   "rendered": True, "synthetic": True}
+                preview = pages.draft.preview.toPlainText()
+                if (pages.draft.suggested is not None or "局内基石" not in preview
+                        or not all(tip and tip in preview for tip in quickplay("51"))):
+                    raise ValueError("选人预览、基石或玩法提示未正常显示")
+                # Exercise the packaged report renderer without a client or a send action.
+                rows = [Stats(50, 30-i, 3.2, 3000-100*i, {h: (3, 5)}) for i, h in enumerate(team)]
+                message = format_report(example, rows, store, 50)
+                compact = chat_line(example, rows, store, 50)
+                if (not pages.draft.report_button.isEnabled() or len(message.splitlines()) != 8
+                        or len(compact.splitlines()) != 1 or len(compact) > 220
+                        or not all(t in compact for t in ("千里马", "上等马", "中等马", "下等马", "纯牛马"))
+                        or message.count("腾讯101胜率") != 5 or not all(t in message for t in (
+                            "千里马", "上等马", "中等马", "下等马", "纯牛马",
+                            "凯特琳 个人3胜/5场", "阵容分析", "搭配建议"))):
+                    raise ValueError("选人简报离线预览未通过核对")
+                report["checks"]["draft_report"] = {"synthetic": True, "seats": 5,
+                                                    "lines": len(compact.splitlines()), "sent": False,
+                                                    "detail_lines": len(message.splitlines())}
+                # Render the actual pure guide without registering a shortcut,
+                # creating a game connection or relying on captured frames.
+                if "F6" not in pages.draft.report_status.text():
+                    raise ValueError("选人简报快捷键提示异常")
+                from .match_report import format_match_report
+                line = format_match_report(example.draft_seats, rows, store, 50)
+                if ("\n" in line or len(line) > 120 or "胜率/KDA" not in line
+                        or not all(t in line for t in ("千里马", "上等马", "中等马", "下等马", "纯牛马"))):
+                    raise ValueError("局内简报离线排版异常")
+                report["checks"]["match_report"] = {"key": "F6", "synthetic": True, "seats": 5,
+                                                    "lines": 1, "sent": False}
+                from dataclasses import replace
+                from .match_chat import team_command, _events, _ENTER, _PASTE
+                # Inspect only the packet layout. No OS input or clipboard calls.
+                keys = (*_ENTER, *_PASTE)
+                events = _events([(k, 0, 0) for k in keys] + [(k, 0, 2) for k in reversed(keys)])
+                packets = [e.payload.keyboard for e in events]
+                if (any(p.vk for p in packets) or [p.scan for p in packets] != [28, 29, 47, 47, 29, 28]
+                        or [p.flags for p in packets] != [8, 8, 8, 10, 10, 10]):
+                    raise ValueError("局内简报按键格式异常")
+                report["checks"]["chat_keys"] = {"scan_codes": True, "sent": False}
+                solo = replace(example, custom_game=True, queue_id=3270, team_ids=team[:1],
+                               draft_seats=example.draft_seats[:1])
+                solo_draft = format_report(solo, rows[:1], store, 50)
+                solo_line = chat_line(solo, rows[:1], store, 50)
+                solo_game = format_match_report(solo.draft_seats, rows[:1], store, 50, custom=True)
+                if ("凯特琳 个人3胜/5场" not in solo_draft or "阵容分析" in solo_draft
+                        or "海克斯匹配" not in solo_game or "凯特琳" not in solo_game
+                        or len(solo_line.splitlines()) != 1
+                        or not all("单人不分档" in t for t in (solo_draft, solo_line, solo_game))
+                        or team_command(solo_game, custom=True, count=1) != "/team " + solo_game):
+                    raise ValueError("单人自定义简报离线预览未通过核对")
+                report["checks"]["custom_report"] = {"queue": 3270, "synthetic": True, "seats": 1,
+                                                     "sent": False}
+                from .shop_overlay import ShopOverlay
+                from .vision.window import Rect
+                guide = host.detail
+                guide.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
+                try:
+                    guide.present(store, "145", Rect(0, 0, 1920, 1080), ("3081", "1029"), ("gold", "gold"))
+                    if (not guide.isVisible() or guide.grab().isNull() or len(guide._best) != 3
+                            or not guide._pairs or guide._odds != (26.1, 41.9, 32.0)
+                            or guide._presented_rect.left < 1507):
+                        raise ValueError("Tab 速览、联动或下一轮品质渲染异常")
+                    report["checks"]["guide"] = {"pure": True, "hero": "145", "rendered": True,
+                                                "compact": True, "key": "Tab", "top": 3,
+                                                "odds": guide._odds, "pairs": len(guide._pairs)}
+                finally:
+                    guide.hide()
+                hint = ShopOverlay(pure_mode=True, hint=True)
+                hint.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
+                try:
+                    screen = Rect(0, 0, 1920, 1080)
+                    hint.present(store, "21", screen)
+                    if hint.isVisible():
+                        raise ValueError("未选命运之武器却显示了首件")
+                    hint.set_context(selected=["3081"])
+                    hint.present(store, "21", screen)
+                    names = [item.name for item, _ in hint._destiny]
+                    if (names != ["风暴狂涌", "视界专注"] or not hint.isVisible()
+                            or hint.grab().isNull() or not all(item.icon in hint._icons for item, _ in hint._destiny)):
+                        raise ValueError("命运首件图标或提示渲染异常")
+                    report["checks"]["destiny_hint"] = {"hero": "21", "items": names, "rendered": True}
+                finally:
+                    hint.hide()
+                shop = ShopOverlay(pure_mode=True)
+                shop.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
+                try:
+                    shop.present(store, "145", screen)
+                    side = shop.destiny_list
+                    if not shop.isVisible() or not shop._guide.sets or side.isVisible():
+                        raise ValueError("常规商店出装显示异常")
+                    before = shop.grab().toImage()
+                    shop.set_context(selected=["3081"])
+                    if (not shop.isVisible() or not side.isVisible() or len(side.rows) != 3
+                            or side.grab().isNull() or before.isNull() or before != shop.grab().toImage()
+                            or side._presented_rect.top < shop._presented_rect.bottom
+                            or side._presented_rect.right > screen.width // 2):
+                        raise ValueError("命运首件列表与顶部常规出装未能同时显示")
+                    choices = [item.name for item, _ in side.rows]
+                    shop.set_context(selected=[])
+                    if side.isVisible() or not shop.isVisible() or before != shop.grab().toImage():
+                        raise ValueError("撤销命运首件后商店显示异常")
+                    report["checks"]["destiny_shop"] = {
+                        "hero": "145", "items": choices, "top_unchanged": True, "left_list": True,
+                        "regular_builds": len(shop._guide.sets), "removed_on_undo": True}
+                finally:
+                    shop.hide()
+                pages.draft.refresh(None)
+                from . import aramhex
+                result = aramhex.augment_stats("115", "1030") or {}
+                if (result.get("games"), result.get("wins")) != (189068, 97019):
+                    raise ValueError("英雄强化胜负数据未通过核对")
+                if len(aramhex.pentakill_stats("115")) != 4 or aramhex.destiny_items("234"):
+                    raise ValueError("五杀技能或命运首件例外不正确")
+                if [r["item"] for r in aramhex.destiny_items("115")] != ["4646", "3135"]:
+                    raise ValueError("命运之武器首件数据不正确")
+                view.tabs.setCurrentWidget(view.statistics)
+                view.set_hero("115")
+                for section in ("augments", "skills", "destiny"):
+                    view.statistics.show_section(section)
+                    app.processEvents()
+                    if not view.statistics.isVisible() or view.statistics.grab().isNull():
+                        raise ValueError("专项统计页未正常渲染")
+                report["checks"]["aramhex"] = {
+                    "patch": aramhex.metadata()["patch"], "seq": aramhex.metadata()["seq"],
+                    "hero_augments": sum(len(aramhex.hero_augments(h)) for h in store.heroes()),
+                    "destiny_items": sum(len(aramhex.destiny_items(h)) for h in store.heroes()),
+                    "pentakill": sum(len(aramhex.pentakill_stats(h)) for h in store.heroes()),
+                    "pages": 3}
+                view.set_hero("157")
+                report["checks"]["player_ui"] = {"home": True, "guide": True, "settings": True, "hero_search": queries}
                 for page in (pages.draft, pages.current.parentWidget(), pages.atlas.parentWidget(), pages.past.parentWidget()):
                     view.tabs.setCurrentWidget(page)
                     app.processEvents()
                     if not page.isVisible() or page.grab().isNull():
-                        raise ValueError("2.0 功能页面离线渲染失败")
+                        raise ValueError("功能页面离线渲染失败")
                 report["checks"]["companion"] = {"pages": 4, "missing_titles": len(pages.missing)}
                 view.tabs.setCurrentIndex(view.rating_tab)
                 app.processEvents()
@@ -314,7 +510,6 @@ def diagnostics(report_path: Path | None, screenshot_path: Path | None, verify_f
                 app.processEvents()
                 if view.leaderboard.grab().isNull():
                     raise ValueError("海克斯榜渲染失败")
-                from PySide6.QtCore import Qt
                 portraits = view.leaderboard.item(0, 4).data(Qt.ItemDataRole.UserRole)
                 loaded = view.leaderboard.portraits.pixmaps
                 if len(portraits) != 5 or any(hid not in loaded or loaded[hid].isNull() for hid in portraits):
@@ -391,7 +586,7 @@ def main(argv=None) -> int:
         store = DataStore(resource_dir / "tencent", directory / "cache")
         settings = Settings(directory)
         view = MainWindow(store, settings)
-        controller = Controller(view, store, settings, resource_dir, directory, offline=args.offline)
+        controller = Controller(view, store, settings, resource_dir, directory, offline=args.offline, pure_mode=True)
         app.aboutToQuit.connect(controller.shutdown)
         if args.minimized:
             view.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)

@@ -58,7 +58,7 @@ def test_curated_pairs_are_known_and_work_in_either_direction(store, strategy):
             assert left | right <= cards.keys(), reason
             for a, b in product(left, right):
                 for owned, candidate in ((a, b), (b, a)):
-                    rows = offer("1007", candidate, "1011")
+                    rows = offer("1007", candidate, "1105")
                     prefs = {candidate: "boost"} if conflict else {}
                     strategy.advise(rows, "99", [owned], [], prefs)
                     assert reason in rows[1]["note"], (owned, candidate)
@@ -111,13 +111,14 @@ def test_equipment_can_rescue_a_weak_card_when_role_alone_cannot(strategy, aid, 
         assert ("装备契合" in rows[1]["note"]) == bool(items)
 
 
-def test_role_and_same_style_explain_their_own_recommendations(strategy):
+def test_role_and_style_without_a_mechanical_link_cannot_override_rank(strategy):
     rows = offer("1007", "1058", "1011")
     strategy.advise(rows, "99", [], [], {})
-    assert winners(rows) == ["1058"] and "无限技能流" in rows[1]["note"]
+    assert winners(rows) == ["1007"] and "攻击特效" in rows[1]["reason"]
     rows = offer("1007", "1058", "1011", ranks=(1, 8, 9))
     strategy.advise(rows, "99", ["1068"], ["3003"], {})
-    assert winners(rows) == ["1058"] and "联动" in rows[1]["note"]
+    assert winners(rows) == ["1007"] and "同属无限技能流" in rows[1]["explanation"]
+    assert "联动" not in rows[1]["note"]
 
 
 @pytest.mark.parametrize("ids", [
@@ -298,3 +299,64 @@ def test_failed_save_retains_match_for_retry(tmp_path, monkeypatch):
     assert j.dirty and len(j.history) == 1 and not j.path.exists()
     j.save()
     assert not j.dirty and Journal(tmp_path).history == j.history
+
+
+def test_effect_notes_cover_known_cards_and_missing_effects_use_hero_ranks(store, strategy):
+    from haikesi.augment_tips import TIPS
+    from haikesi.pentakill import SKILL_KEYS
+    ranked = {a["id"] for h in store.heroes() for a in store.hero_detail(h)["augments"]}
+    assert TIPS.keys() <= ranked and len(TIPS) >= 220
+    assert not TIPS.keys() & SKILL_KEYS.keys()
+    assert all(0 < len(tip) <= 13 for tip in TIPS.values())
+    for aid in ranked:
+        row = offer(aid, "1007", "1004")[0]
+        row["rank_scope"] = "hero_rarity"
+        strategy.advise([row], "unknown", [], [], {})
+        assert row["reason"] and row["explanation"]
+        assert "%" not in row["reason"] + row["explanation"]
+        if aid not in TIPS:
+            assert "同稀有度" in row["explanation"]
+
+
+@pytest.mark.parametrize("pick,card,word", [
+    ("1045", "1092", "灼烧可暴击"), ("1092", "2102", "灼烧可暴击"),
+    ("1048", "3123", "重叠"), ("1004", "1344", "封印大招"), ("1011", "1004", "封印大招"),
+    ("1068", "1058", "同属无限技能流"),
+])
+def test_reasons_identify_the_owned_card(store, strategy, pick, card, word):
+    rows = offer("1007", card, "1047")
+    strategy.advise(rows, "51", [pick], [], {})
+    assert store.augments()[pick]["name"] in rows[1]["explanation"]
+    assert word in rows[1]["explanation"]
+    assert "胜率" not in rows[1]["reason"]
+
+
+@pytest.mark.parametrize("item,card", [("3084", "1041"), ("3107", "1037"), ("3031", "1336"),
+                                       ("3068", "1319"), ("6653", "1092"), ("223031", "1336")])
+def test_reasons_identify_a_purchased_item(store, strategy, item, card):
+    rows = offer("1007", card, "1047")
+    strategy.advise(rows, "51", [], [item], {})
+    name = store.items()[item]["name"]
+    assert name in rows[1]["reason"] and name in rows[1]["explanation"]
+    strategy.advise(rows, "51", [], [], {})
+    assert "已买" not in rows[1]["explanation"]
+
+
+def test_inapplicable_effect_is_not_described_as_a_combo(strategy):
+    for aid, pick in (("1092", "1319"), ("1204", "1353"), ("1030", "2087"), ("1181", "1319")):
+        rows = offer("1007", aid, "1047")
+        strategy.advise(rows, "51", [pick], [], {})
+        assert strategy.cards[pick]["name"] not in rows[1]["explanation"]
+
+
+def test_known_unranked_offer_can_explain_effect_but_never_promote_it(store, strategy):
+    from haikesi.app import pick_text
+    ids = ["1045", "1092", "3123"]
+    rows = store.recommend("51", ids)
+    assert not rows[0]["rank"]
+    strategy.advise(rows, "51", ["1092"], [], {"1045": "boost"})
+    assert "易损" in rows[0]["explanation"] and "灼烧可暴击" in pick_text(rows[0])[-1]
+    assert not rows[0]["tier"] and not winners(rows)
+    rows = store.recommend(None, ids)
+    strategy.advise(rows, None, [], [], {})
+    assert not any(row.get("reason") or row["preferred"] for row in rows)

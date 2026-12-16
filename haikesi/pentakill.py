@@ -1,14 +1,17 @@
-"""Pentakill encounter. The keys are Tencent IDs, the order is editorial."""
+"""Tencent Pentakill skill identifiers and hero-specific display data."""
 from __future__ import annotations
 
 import json
 from functools import lru_cache
 
-from .runtime import resources
+from .runtime import percent, resources
 
 
 # Tencent kiwi_augments.json, GoH_PentakillAug_Q/W/E/R. 3176 has no skill.
 SKILL_KEYS = {"3170": "Q", "3171": "W", "3172": "E", "3173": "R"}
+# 101 may temporarily omit the event from the refreshed regular augment list.
+# These are the verified event titles in the bundled Tencent dictionary.
+SKILL_TITLES = {"3170": "重型", "3171": "力量", "3172": "鞭挞", "3173": "厄运"}
 
 
 @lru_cache(maxsize=2)
@@ -17,7 +20,7 @@ def _table(name: str) -> dict:
         table = json.loads((resources() / name).read_bytes())
         return table if isinstance(table, dict) else {}
     except (OSError, ValueError):
-        # A missing optional lookup must not break ordinary augments or F7.
+        # A missing optional lookup must not break ordinary augments or the Tab panel.
         return {}
 
 
@@ -28,6 +31,25 @@ def spell_names(hero_id) -> dict[str, str]:
             and len(set(row.values())) == 4):
         return row
     return {}
+
+
+def skill_statistics(hero_id) -> dict[str, dict]:
+    """Use matching hero/skill samples only. R can appear outside the QWE offer."""
+    from . import aramhex
+
+    names = spell_names(hero_id) if hero_id else {}
+    stats = aramhex.pentakill_stats(hero_id) if hero_id else {}
+    return {key: {"name": names.get(key, ""), "stats": stats.get(key)} for key in "QWER"}
+
+
+def skill_result(stats: dict | None) -> tuple[str, str]:
+    """Separate the holder win rate and sample so the card can enlarge the rate."""
+    if not stats:
+        return "", ""
+    sample = f'{stats["games"]:,}人次'
+    if stats["low_sample"]:
+        sample = "小样本 · " + sample
+    return percent(stats["win_rate"]), sample
 
 
 def priority_for(hero_id) -> tuple[str, str]:

@@ -245,3 +245,54 @@ def test_offline_real_ocr_reads_synthetic_chinese(monkeypatch):
     from rapidocr.utils.download_file import DownloadFile
     with pytest.raises(RuntimeError, match="禁止联网"):
         DownloadFile.run(None)
+
+
+def test_still_offer_is_verified_once_before_regular_cache_expiry(monkeypatch):
+    from unittest.mock import Mock
+    now = [100.]
+    monkeypatch.setattr("haikesi.vision.detector.time.monotonic", lambda: now[0])
+    ocr = Mock()
+    names = {"a": "秘术冲拳", "b": "珠光护手", "c": "魔法飞弹"}
+    ocr.recognize.side_effect = [(name, .99) for name in names.values()] * 2
+    detector = AugmentDetector(NameMatcher(names), ocr=ocr)
+    detector.ensure_calibration(1920, 1080)
+    window = Rect(0, 0, 1920, 1080)
+    region = detector.strip_rect(window)
+    strip = np.full((region.height, region.width, 3), 25, np.uint8)
+    first = detector.check_strip(strip, window)
+    assert first.slots == list(names) and first.observation == 1
+    for offset, reads in ((.1, 3), (.3, 3), (.4, 6), (.8, 6), (1., 6), (3., 6)):
+        now[0] = 100 + offset
+        seen = detector.check_strip(strip, window)
+        assert ocr.recognize.call_count == reads and seen.observation == reads // 3
+        assert seen.slots == first.slots and not any(seen.pending_columns)
+        assert seen.source == ("strip" if offset == .4 else "cache")
+    detector.clear_tracking()
+    assert detector._verify_group is detector._verify_at is None
+
+
+@pytest.mark.parametrize("first,second,accept", [
+    (("邦！", .94), None, True), (("邦！", .89), ("邦！", .95), True),
+    (("邦！", .89), ("邦！", .88), False), (("邦！", .89), ("回力OK镖", .99), False),
+    (("邦！", .79), None, False), (("邦！", float("nan")), None, False),
+    (("珠光护手", .99), None, False), (("未知", .99), None, False),
+])
+def test_layout_recovery_requires_exact_title_and_consistent_anchors(first, second, accept):
+    from unittest.mock import Mock
+    ocr = Mock()
+    ocr.recognize.side_effect = [first, second]
+    names = {"a": "回力OK镖", "b": "珠光护手", "c": "邦！"}
+    detector = AugmentDetector(NameMatcher(names), ocr=ocr)
+    detector.ensure_calibration(1280, 720)
+    frame = np.zeros((720, 1280, 3), np.uint8)
+    boxes = detector.calibration.pixel_boxes(1280, 720)
+    slots = ["a", "b", None]
+    texts = [names["a"], names["b"], ""]
+    assert detector._recover_column(frame, slots, texts, [boxes[0], boxes[2], None]) is None
+    assert detector._recover_column(frame, slots, texts, boxes) is None
+    ocr.recognize.assert_not_called()
+    result = detector._recover_column(frame, slots, texts, [*boxes[:2], None])
+    assert bool(result) is accept
+    assert slots[-1] is None and texts[-1] == ""
+    if accept:
+        assert result == (2, list(names), list(names.values()), boxes)

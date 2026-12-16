@@ -36,6 +36,33 @@ def test_version_is_strict(bad):
         up.version(bad)
 
 
+@pytest.mark.parametrize("local,remote,newer", [
+    ("2.9.19", "3.0.0", True),
+    ("3.0.0-rc.1", "2.9.19", False),
+    ("3.0.0-rc.1", "3.0.0", True),
+    ("3.0.0-rc.10", "3.0.0", True),
+    ("3.0.0", "3.0.0", False),
+    ("3.0.0", "3.0.1", True),
+    ("3.0.1-rc.1", "3.0.0", False),
+    ("3.0.1-rc.1", "3.0.1", True),
+])
+def test_stable_update_order_including_local_candidates(monkeypatch, local, remote, newer):
+    monkeypatch.setattr(up, "__version__", local)
+    assert replace(RELEASE, number=remote).newer is newer
+
+
+def test_candidate_tag_cannot_masquerade_as_a_stable_update(monkeypatch):
+    monkeypatch.setattr(up, "__version__", "3.0.0-rc.1")
+    tag = "v3.0.0-rc.2"
+    body = metadata()
+    body.update(tag_name=tag, html_url=f"{up.HOME}/tag/{tag}")
+    body["assets"][0]["browser_download_url"] = f"{up.HOME}/download/{tag}/{up.SETUP}"
+    with pytest.raises(up.UpdateError, match="版本号"):
+        up.parse_release(body)
+    with pytest.raises(up.UpdateError, match="版本号"):
+        _ = replace(RELEASE, number=tag[1:]).newer
+
+
 @pytest.mark.parametrize("field,value", [
     ("draft", True), ("prerelease", True), ("tag_name", "v1.2.3-rc"),
     ("html_url", "https://github.com/SCP24317628/other/releases/tag/v99.12.1"),
@@ -123,6 +150,27 @@ def test_download_validation_and_tamper(fixture_root, monkeypatch):
         up.verify_download(path, RELEASE)
     with pytest.raises(up.UpdateError, match="降级"):
         up.verify_download(path, replace(RELEASE, number="0.0.1"))
+
+
+@pytest.mark.parametrize("local", ["2.9.19", "3.0.0-rc.1"])
+def test_install_stable_after_rc_or_legacy_and_reject_repeat(fixture_root, monkeypatch, local):
+    import psutil
+    release = replace(RELEASE, number="3.0.0")
+    monkeypatch.setattr(up, "__version__", local)
+    monkeypatch.setattr(up, "_game_running", lambda: False)
+    monkeypatch.setattr(psutil, "pid_exists", lambda _: False)
+    monkeypatch.setattr(up, "check_latest", lambda: release)
+    monkeypatch.setattr(up, "_pe_versions", lambda _: [(3, 0, 0, 0)] * 2)
+    opened = Mock()
+    monkeypatch.setattr(os, "startfile", opened, raising=False)
+    path = up.download(release, threading.Event(), Mock())
+    request = json.dumps([os.getppid(), path.parent.name, release.number, release.sha256])
+    up._install(request)
+    opened.assert_called_once_with(str(path), "open", cwd=str(path.parent))
+    monkeypatch.setattr(up, "__version__", "3.0.0")
+    with pytest.raises(up.UpdateError, match="更新请求无效"):
+        up._install(request)
+    assert opened.call_count == 1
 
 
 def test_cancellation_discards_only_own_temporary_setup(fixture_root, monkeypatch):
@@ -219,6 +267,19 @@ def test_report_never_copies_untrusted_fields(tmp_path):
     assert not up.read_update_log(tmp_path)
 
 
+def test_player_report_separates_checks_from_system_details(tmp_path):
+    report = ui.environment_report(tmp_path)
+    report.update(game_path_configured=True, game_path_valid=False,
+                  local_data_available=False, models_present=False,
+                  state_directory_writable=False, install_label_ok=True, update_integrity_ok=True,
+                  capture={"code": "TARGET_BACKGROUND", "target_integrity": "高"})
+    view = ui.describe(report)
+    for advice in ("切回游戏", "重新选择 Game 文件夹", "重新安装助手", "更新数据", "无法保存设置和战绩"):
+        assert advice in view
+    assert not any(word in view for word in ("Windows", "临时", "权限", "内部版本", "GB", "程序更新"))
+    assert all(key in report for key in ("windows_build", "temp_free_gib", "process_integrity"))
+
+
 def test_local_log_uses_enumerated_events_only(tmp_path):
     up.append_log(tmp_path, "check")
     up.append_log(tmp_path, "https://example.invalid/private")
@@ -226,6 +287,30 @@ def test_local_log_uses_enumerated_events_only(tmp_path):
     up.append_log(tmp_path, "cancel")
     assert len(up.read_update_log(tmp_path)) == 2
     assert "private" not in (tmp_path / "update.log").read_text(encoding="utf-8")
+
+
+def test_log_preserves_candidate_and_stable_entries(tmp_path):
+    up.append_log(tmp_path, "check", "3.0.0-rc.1")
+    up.append_log(tmp_path, "found", "3.0.0")
+    up.append_log(tmp_path, "found", "3.0.0-rc.1\nprivate")
+    up.append_log(tmp_path, "found", "3.0.0-rc.0")
+    entries = up.read_update_log(tmp_path)
+    assert [line.split("  ")[1] for line in entries] == ["v3.0.0-rc.1", "v3.0.0"]
+    assert "private" not in (tmp_path / "update.log").read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("task,error,expected", [
+    ("environment", OSError("secret"), "检测"),
+    ("feedback", OSError("secret"), "保存问题报告"),
+    ("check", up.UpdateError("GitHub 未提供有效的 SHA-256，已停止更新。"), "稍后再试"),
+    ("download", up.UpdateError("请用普通用户权限重启助手后更新，无需管理员权限。"), "双击打开"),
+    ("download", up.UpdateError("SHA-256 校验失败，请重新下载。"), "重新下载"),
+    ("install", OSError("secret"), "重新检查更新"),
+])
+def test_player_errors(task, error, expected):
+    text = ui._failure(task, error)
+    assert expected in text
+    assert not any(word in text for word in ("secret", "SHA-256", "GitHub", "完整性"))
 
 
 def test_offscreen_update_ui(tmp_path):
@@ -236,7 +321,7 @@ def test_offscreen_update_ui(tmp_path):
 
 
 def run_ui(directory):
-    from PySide6.QtWidgets import QApplication, QWidget
+    from PySide6.QtWidgets import QApplication, QLabel, QWidget
     app = QApplication([])
     parent = QWidget()
     parent.controller = SimpleNamespace(updating=False, builds_busy=False, capture_diagnostic=None)
@@ -269,18 +354,51 @@ def run_ui(directory):
             time.sleep(.01)
 
     def dialog(offline):
-        d = ui.MaintenanceDialog(parent, None, directory, {}, busy.is_set, quit_cb, offline)
+        settings = {} if offline else {"hotkey": "F11"}
+        d = ui.MaintenanceDialog(parent, None, directory, settings, busy.is_set, quit_cb, offline)
+        d.resize(740, 500)
         d.show()
-        wait_for(lambda: not d._task)
-        assert "游戏目录" in d.output.toPlainText()
+        app.processEvents()
+        assert d.tabs.tabText(d.tabs.currentIndex()) == "快速上手"
+        assert not d._task and not d.output.toPlainText() and d.details.isHidden()
+        visible = " ".join(w.text() for w in d.findChildren(QLabel) if w.isVisible())
+        assert all(key in visible for key in ("选英雄", "挑强化", "买装备", "选人和局内发队聊简报", "全队可见",
+                                             "胜率仅自己可见", "本局速览", "按住", "松开即收起"))
+        shortcuts = d.tabs.currentWidget().findChildren(QLabel, "guideKey")
+        assert {label.text() for label in shortcuts} == {"F6", "Tab", "P"}
+        assert not any(word in visible for word in ("Ctrl", "F7", "F11", "候选标题小图"))
+        assert all(label.isVisible() and label.width() >= label.sizeHint().width() for label in shortcuts)
+        assert not any(i.geometry().intersects(j.geometry()) for i in shortcuts for j in shortcuts if i is not j)
+        assert not any(word in visible for word in ("Windows", "SHA-256", "GitHub", "权限", "目录", "日志"))
         return d
 
+    up.integrity = Mock(return_value=0x3000)
     offline = dialog(True)
+    up.integrity.assert_not_called()
     assert not offline.action.isEnabled()
     offline.check_update()
-    offline.save_feedback()
+    offline.tabs.setCurrentIndex(1)
+    answers = " ".join(w.text() for w in offline.findChildren(QLabel) if w.isVisible())
+    assert all(key in answers for key in ("没认出英雄？", "主窗口「本局强化」", "记为已选", "按住 Tab"))
+    offline.tabs.setCurrentIndex(2)
+    highlights = " ".join(w.text() for w in offline.findChildren(QLabel) if w.isVisible())
+    assert all(key in highlights for key in ("F6", "只发一条简报", "选人搭配", "关闭聊天框", "请勿打字或复制",
+                                             "只有选人时按过 F6", "确认没发出", "自动补发一次", "3 秒", "Esc",
+                                             "本局速览", "英雄优选", "下轮品质概率", "强化联动", "五杀摇滚", "技能候选卡",
+                                             "持有胜率", "命运之武器", "确认拿到", "短暂显示", "按 P"))
+    assert not any(word in answers + highlights for word in ("最近候选", "打开攻略", "本局攻略", "F7", "Ctrl"))
+    offline.tabs.setCurrentIndex(3)
+    offline.environment.click()
+    wait_for(lambda: not offline._task)
+    assert "游戏目录" in offline.output.toPlainText() and "双击打开" in offline.output.toPlainText()
+    assert all(word not in offline.output.toPlainText() for word in ("Windows", "权限", "临时", "内部版本"))
+    assert "暂停" not in offline.status.text()
+    offline.history.click()
+    assert offline.log.isVisible() and "暂无" in offline.log.toPlainText()
+    offline.feedback.click()
     wait_for(lambda: not offline._task)
     assert list((directory / "feedback").glob("*.zip"))
+    assert offline.folder.isVisible() and str(directory) not in offline.status.text()
     offline.close()
     d = dialog(False)
     parent.controller.updating = True
@@ -296,7 +414,16 @@ def run_ui(directory):
     check_gate.set()
     d.action.click()
     wait_for(lambda: d.action.text() == "确认下载")
-    assert "<b>text</b>" in d.notes.toPlainText() and calls == ["check", "check"]
+    assert calls == ["check", "check"] and d.details.isVisible()
+    assert RELEASE.number in d.status.text() and RELEASE.notes not in d.status.text()
+    assert RELEASE.sha256 not in d.status.text()
+    d.details.click()
+    details = app.activeModalWidget()
+    note = details.findChild(ui.QTextBrowser).toPlainText()
+    assert RELEASE.notes in note and RELEASE.number in note
+    assert RELEASE.sha256 not in note and "SHA-256" not in note
+    assert d._release.sha256 == RELEASE.sha256
+    details.reject()
     d.action.click()
     wait_for(lambda: d.action.text() == "退出并安装")
     assert calls[-1] == "download"
@@ -304,6 +431,24 @@ def run_ui(directory):
     d.action.click()
     assert "install" not in calls and not quit_cb.called
     busy.clear()
+    d.action.click()
+    wait_for(lambda: d.action.text() == "确认下载")
+    d.cancel.click()
+    assert d.details.isHidden() and not d._release and "取消" in d.status.text()
+    # GitHub's latest endpoint only returns stable tags, including when running an RC.
+    current = "2.9.19" if "-rc." in ui.__version__ else ui.__version__
+    up.check_latest = Mock(return_value=replace(RELEASE, number=current))
+    d.action.click()
+    wait_for(lambda: not d._task)
+    assert "无需更新" in d.status.text() and d.details.isHidden()
+    up.check_latest = check
+    up.download = Mock(side_effect=up.UpdateError("请用普通用户权限重启助手后更新，无需管理员权限。"))
+    d.action.click()
+    wait_for(lambda: d.action.text() == "确认下载")
+    d.action.click()
+    wait_for(lambda: not d._task)
+    assert "双击打开" in d.status.text() and d.action.isEnabled() and not quit_cb.called
+    up.download = download
     d.action.click()
     wait_for(lambda: d.action.text() == "确认下载")
     d.action.click()

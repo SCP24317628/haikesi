@@ -59,6 +59,7 @@ def bare_vision():
 
 def harness():
     obj = SimpleNamespace()
+    obj.pure_mode = False
     obj.state = GameState(connected=True, phase="ChampSelect", hero_id="157", game_id="1", is_hex=True,
                           queue_id=2400, game_root=Path("Game"))
     obj.observed_state = None
@@ -91,12 +92,15 @@ def harness():
     obj.store.hero_detail.return_value = {"builds": {}}
     obj.events = SimpleNamespace(builds=FakeSignal())
     obj.view = SimpleNamespace(shop=Mock(), update_status=Mock(), team=Mock(), set_hero=Mock(), reload_heroes=Mock(),
-                               status=Mock(), status_detail=Mock())
+                               game_status=Mock())
     obj.vision = bare_vision()
     obj.detail = Mock()
+    obj.detail.isVisible.return_value = False
+    obj.sync_shortcuts = Mock()
     obj.cards = [Mock(row={"preferred": False}) for _ in range(4)]
     obj.hide_cards = Mock()
     obj.settings = {"auto_update": False, "manual_mode": False}
+    obj.overlays_hidden = False
     obj.checked_startup = True
     obj.last_game_identity = None
     obj.was_in_game = False
@@ -105,7 +109,7 @@ def harness():
     obj.updating = False
     obj.show_status = Mock()
     obj.start_update = Mock()
-    for name in ("prepare_builds", "submit_cleanup", "on_builds", "effective_hex", "session_id"):
+    for name in ("prepare_builds", "submit_cleanup", "on_builds", "effective_hex", "session_id", "sync_rounds"):
         setattr(obj, name, MethodType(getattr(Controller, name), obj))
     return obj
 
@@ -382,14 +386,14 @@ class ShopLifecycleTests(unittest.TestCase):
             known = replace(unknown, hero_id="17")
             Controller.on_game(c, known)
             self.finish()
-            self.assertIn("局内补写", c.view.shop.setText.call_args.args[0])
+            self.assertIn("配装方案可能下局才显示", c.view.shop.setText.call_args.args[0])
             self.assertEqual(c.build_writer.write.call_args.args[1]["id"], "17")
             Controller.on_game(c, known)
             self.assertFalse(DeferredThread.queue)
             c.build_writer.write.return_value = {"status": "unchanged", "written": ["a", "b", "c"]}
             Controller.on_game(c, replace(known, phase="Reconnect"))
             self.finish()
-            self.assertIn("局内补写", c.view.shop.setText.call_args.args[0])
+            self.assertIn("配装方案可能下局才显示", c.view.shop.setText.call_args.args[0])
             c.submit_cleanup()
             c.build_writer.cleanup.assert_not_called()
         self.assertEqual(c.build_writer.write.call_count, 2)
@@ -614,21 +618,22 @@ class CaptureLifecycleTests(unittest.TestCase):
         c.show_status = MethodType(Controller.show_status, c)
         c.current_context = None  # The user switched from the game to the assistant.
         c.show_status()
-        self.assertIn("暂不可用", c.view.status.setText.call_args.args[0])
-        self.assertIn("拒绝采集", c.view.status_detail.setText.call_args.args[0])
+        self.assertIn("暂时看不到游戏画面", c.view.game_status.call_args.args[0])
+        self.assertIn("无法读取画面", c.view.game_status.call_args.args[1])
+        self.assertTrue(c.view.game_status.call_args.args[3])
         c.current_context = FrameContext("session", 1, (0, 0, 1920, 1080), "157", 100.0)
         c.capture_diagnostic = None
         c.show_status()
-        self.assertNotIn("正在本地识别", c.view.status.setText.call_args.args[0])
+        self.assertNotIn("识别已开启", c.view.game_status.call_args.args[0])
         c.capture_diagnostic = CaptureStatus("FRAME_READY", True, "已恢复")
         c.show_status()
-        self.assertIn("正在本地识别", c.view.status.setText.call_args.args[0])
+        self.assertIn("识别已开启", c.view.game_status.call_args.args[0])
         with patch("haikesi.controller.win.find_game_window", return_value=1), \
              patch("haikesi.controller.win.client_rect", return_value=Rect(0, 0, 1920, 1080)), \
              patch("haikesi.controller.win.is_foreground", return_value=False):
             Controller.tick(c)
-        self.assertNotIn("正在本地识别", c.view.status.setText.call_args.args[0])
-        self.assertNotIn("已验证目标窗口画面", c.view.status_detail.setText.call_args.args[0])
+        self.assertNotIn("识别已开启", c.view.game_status.call_args.args[0])
+        self.assertIn("切回游戏", c.view.game_status.call_args.args[0])
 
     def test_client_window_does_not_become_game_mode_or_card_capture(self):
         target = bare_vision().probe.inspect.return_value
@@ -675,11 +680,12 @@ class CaptureLifecycleTests(unittest.TestCase):
         Controller.on_capture_status(c, c.vision.events.capture_status.packets[-1])
         c.show_status()
         c.show_status()
-        self.assertIn("一致权限", c.view.status_detail.setText.call_args.args[0])
+        self.assertIn("同一账户", c.view.game_status.call_args.args[1])
         c.vision.publish_capture_status(ctx, CaptureStatus("FRAME_READY", True, "已恢复"))
         Controller.on_capture_status(c, c.vision.events.capture_status.packets[-1])
-        self.assertNotIn("一致权限", c.view.status_detail.setText.call_args.args[0])
-        self.assertIn("已验证目标窗口画面", c.view.status_detail.setText.call_args.args[0])
+        self.assertNotIn("同一账户", c.view.game_status.call_args.args[1])
+        self.assertIn("识别已开启", c.view.game_status.call_args.args[0])
+        self.assertFalse(c.view.game_status.call_args.args[3])
 
     def test_old_window_capture_error_cannot_apply_to_new_session(self):
         c = harness()

@@ -1,9 +1,6 @@
 """Offline user journeys. Synthetic game and GUI state only."""
-import json
 from pathlib import Path
-import zipfile
 
-import numpy as np
 import pytest
 from PySide6.QtCore import QUrl
 from PySide6.QtWidgets import QApplication
@@ -11,7 +8,6 @@ from PySide6.QtWidgets import QApplication
 from haikesi.app import MainWindow, SettingsDialog, read_options
 from haikesi.controller import Controller, present_offer
 from haikesi.data import DataStore
-from haikesi.feedback import save_titles
 from haikesi.game import GameState
 from haikesi.runtime import Settings, resources
 from haikesi.vision.detector import Offer
@@ -86,6 +82,40 @@ def test_old_snapshot_cannot_contaminate_next_match(control):
     assert not p.context("51")[0]
 
 
+def test_round_cards_expose_only_valid_actions_and_local_artwork(control):
+    p = control.companion
+    assert not p.add.isEnabled() and "等待海克斯对局" in p.current.toPlainText()
+    p.j.enter("sample", "99", True, True)
+    p.j.live({"augments": ["1045"]})
+    p.j.change("1092")
+    p.j.last_choices = ["1045", "1092", "1048"]
+    p.render()
+    current = p.current.toHtml()
+    assert "local:remove/1092" in current and "local:remove/1045" not in current
+    assert "local:add/1048" in current and "local:add/1045" not in current
+    assert "灼烧暴击流" in p.current.toPlainText()
+    for browser in (p.current, p.atlas):
+        html = browser.toHtml()
+        assert 'src="file:' in html and 'src="http' not in html
+    assert "local:view/1048" in p.atlas.toHtml()
+    p.action(QUrl("local:view/1048"))
+    assert "local:all/" in p.atlas.toHtml() and "暴击爆发流" in p.atlas.toPlainText()
+
+
+def test_history_excludes_unknown_games_from_displayed_win_rate(control):
+    p = control.companion
+    assert not p.reset.isEnabled() and "还没有对局记录" in p.past.toPlainText()
+    p.j.history = [dict(hero="99", picks=[], items=[], result="", at=0)]
+    p.history()
+    assert "%" not in p.past.toPlainText() and "待确认" in p.past.toPlainText()
+    assert "local:win/0" in p.past.toHtml() and "local:loss/0" in p.past.toHtml()
+    p.j.history.extend(dict(hero="99", picks=[], items=[], result=r, at=0) for r in ("win", "loss"))
+    p.history()
+    assert "50.0%" in p.past.toPlainText() and "local:undo/1" in p.past.toHtml()
+    p.scope.setCurrentIndex(2)
+    assert "还没记录强化" in p.past.toPlainText()
+
+
 def test_atlas_preference_and_settings(control):
     c = control
     p = c.companion
@@ -115,21 +145,12 @@ def offer():
                  [(x, 415, x+310, 465) for x in (433, 805, 1175)], timed_out=(False, False, True))
 
 
-def test_title_feedback_is_cropped_and_redacted(tmp_path):
-    frame = np.zeros((1080, 1920, 3), np.uint8)
-    group = offer()
-    assert save_titles(tmp_path, frame, (0, 0), group)
-    with zipfile.ZipFile(next(tmp_path.rglob("*.zip"))) as archive:
-        assert len(archive.namelist()) == 4
-        assert json.loads(archive.read("result.json"))["ids"] == ["1041", "1045", None]
-        assert b"private" not in archive.read("result.json")
-        for i in range(1, 4):
-            import cv2
-            image = cv2.imdecode(np.frombuffer(archive.read(f"title-{i}.png"), np.uint8), 1)
-            assert image.shape == (50, 310, 3)
-    group.boxes[0] = (0, 0, 1920, 1080)
-    assert not save_titles(tmp_path, frame, (0, 0), group)
-    assert not save_titles(tmp_path, frame, (0, 0), None)
+def test_no_capture_shortcut_or_feedback_images(control):
+    c = control
+    assert c.shortcuts == (c.report_key, c.match_key)
+    assert not hasattr(c, "feedback_key") and not hasattr(c, "save_feedback")
+    assert not hasattr(c.vision, "request_feedback")
+    assert not (c.directory / "feedback").exists()
 
 
 def test_timeout_hint_is_not_an_old_score(control, monkeypatch):
@@ -154,3 +175,100 @@ def test_title_import_only_fills_missing_ranked_names(tmp_path):
     assert s.import_titles(file) == 1 and s.title_revision == 1
     assert s.augments()["1045"]["name"] == "本地补充示例"
     assert DataStore(s.bundled, s.cache).augments()["1045"]["name"] == "炼狱导管"
+
+
+def test_reasons_follow_observed_rounds_without_repainting_identical_frames(control, monkeypatch):
+    c, p = control, control.companion
+    state = GameState(True, "InProgress", "51", ["51"], "843", 2400, True, True, Path("Fake"))
+    c.events.game.emit(state)
+    p.take((p.request, {"augments": ["1045", "1048"], "items": ["3031"]}))
+
+    def show(ids):
+        rows = c.store.recommend("51", ids)
+        p.advise(rows, "51", ids)
+        return rows
+
+    ids = ["1092", "3123", "1336"]
+    rows = show(ids)
+    assert "炼狱导管" in rows[0]["reason"] and "重叠" in rows[1]["reason"]
+    assert rows[2]["preferred"]
+    guidance = p.current.toPlainText().split("搭配与后续选择")[-1]
+    assert "珠光手镯" not in guidance and "易损" in guidance
+    p.details()
+    for browser in (p.current, c.detail.browser):
+        text = browser.toPlainText()
+        assert "灼烧可暴击" in text and "效果重叠" in text
+        assert "本轮首选" in text and "可重随" in text and "local:add/1092" in browser.toHtml()
+    with monkeypatch.context() as patch:
+        patch.setattr(p, "render", lambda: pytest.fail("Repeated offer should not trigger a new layout"))
+        for _ in range(30):
+            assert show(ids) == rows
+    show([*ids, None])
+    assert "本轮首选" not in p.current.toPlainText()
+    show(ids)
+    c.hide_cards()
+    assert "本轮首选" not in p.current.toPlainText() and p.j.last_choices == ids
+    show(ids)
+    c.hide_cards((True, False, False))
+    assert not p.choice_reasons and not p.j.last_choices
+    show(ids)
+    p.action(QUrl("local:add/1092"))
+    assert not p.choice_reasons and "本轮首选" not in p.current.toPlainText()
+    assert "local:remove/1092" in p.current.toHtml()
+    assert "local:remove/1045" not in p.current.toHtml()
+    show(["3170", "3171", "3172"])
+    assert not p.choice_reasons
+    state.game_id = "844"
+    c.events.game.emit(state)
+    assert not p.choice_reasons and not p.j.last_choices and "炼狱导管" not in p.current.toPlainText()
+
+
+def test_reason_details_escape_local_titles_and_hide_outdated_purchases(control):
+    p = control.companion
+    control.events.game.emit(GameState(True, "InProgress", "51", ["51"], "551", 2400, True, True))
+    ids = ["1092", "3123", "1336"]
+    p.take((p.request, {"items": ["3031"]}))
+    p.advise(control.store.recommend("51", ids), "51", ids)
+    assert "已买「无尽之刃」" in p.current.toPlainText()
+    control.events.game.emit(control.state)
+    p.take((p.request, {"items": [], "gold": 10}))
+    assert "已买" not in p.current.toPlainText()
+    p.choice_reasons = {"1092": ("", '<img src="http://example.invalid">')}
+    p.render()
+    assert '<img src="http' in p.current.toPlainText()
+    assert 'src="http' not in p.current.toHtml()
+
+
+def test_offer_and_shop_share_live_teams_without_carrying_them_to_next_match(control):
+    c, p = control, control.companion
+    state = GameState(True, "InProgress", "115", ["115", "1", "4", "22", "51"],
+                      "845", 2400, True, True, Path("Fake"))
+    c.events.game.emit(state)
+    p.take((p.request, {"level": 3, "game_time": 45, "enemies": ["12", "201"]}))
+    ids = ["1030", "1045", "1048"]
+    rows = c.store.recommend("115", ids)
+    p.advise(rows, "115", ids)
+    p.details()
+    assert rows[1]["preferred"]
+    for page in (p.current, c.detail.browser):
+        assert all(t in page.toPlainText() for t in ("黯炎火炬", "卢登的回声", "兰德里的折磨"))
+    p.action(QUrl("local:add/1030"))
+    assert "下一件 · 卢登的回声" in p.current.toPlainText()
+    c.events.game.emit(state)
+    live = {"items": ["6655"], "level": 9, "gold": 3300, "enemies": ["11", "24"]}
+    p.take((p.request, live))
+    assert "下一件 · 中娅沙漏" in p.current.toPlainText()
+    c.shop_overlay.set_context(*p.context("115"))
+    c.shop_overlay.present(c.store, "115", Rect(0, 0, 1920, 1080))
+    assert c.shop_overlay._advice.target == "3157"
+    c.events.game.emit(state)
+    live.update(level=16, enemies=["1", "4"], enemy_items=[["4401"], ["3065"]])
+    p.take((p.request, live))
+    c.shop_overlay.set_context(*p.context("115"))
+    assert c.shop_overlay._advice.target == "3135"
+    assert "下一件 · 虚空之杖" in p.current.toPlainText() and "后期补强" in p.current.toPlainText()
+    live["enemy_items"][1].clear()
+    assert c.shop_overlay._context["enemy_items"][1] == ("3065",)
+    state.game_id, state.team_ids = "846", ["115"]
+    c.events.game.emit(state)
+    assert "虚空之杖" not in p.current.toPlainText() and not p.context("115")[0]

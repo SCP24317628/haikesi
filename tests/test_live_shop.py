@@ -42,7 +42,7 @@ def test_single_local_request_contains_no_player_identity(snapshot):
     reader = live.LiveReader(store())
     with patch.object(live.requests, "Session", return_value=session):
         assert reader.read("51") == {"gold": 875.5, "items": ["1038", "1042", "1042"],
-                                     "enemies": ["50"], "result": "win", "augments": []}
+                                     "enemies": ["50"], "allies": ["1"], "result": "win", "augments": []}
         assert session.trust_env is False
         session.get.assert_called_once_with("https://127.0.0.1:2999/liveclientdata/allgamedata",
             verify=False, timeout=(.25, .5), allow_redirects=False, stream=True)
@@ -59,6 +59,9 @@ def test_single_local_request_contains_no_player_identity(snapshot):
 
 def test_reject_ambiguous_or_stale_player(snapshot):
     data = store()
+    snapshot["gameData"] = {"gameTime": 100}
+    snapshot["activePlayer"]["level"] = 8
+    snapshot["allPlayers"][1]["items"] = [{"itemID": 3084}]
     assert live.parse_live(snapshot, "50", data) == live._empty()
     snapshot["allPlayers"].append(dict(snapshot["allPlayers"][0]))
     assert live.parse_live(snapshot, "51", data) == live._empty()
@@ -69,6 +72,63 @@ def test_reject_ambiguous_or_stale_player(snapshot):
     assert live.parse_live(snapshot, "51", data)["gold"] == 875.5
     snapshot["allPlayers"][0]["championId"] = 50
     assert live.parse_live(snapshot, "51", data) == live._empty()
+
+
+def test_visible_gear_stays_with_recognized_champion_in_team_order(snapshot):
+    active = snapshot["activePlayer"]
+    active["level"] = 18
+    snapshot["gameData"] = {"gameTime": 630.95, "playerName": "private"}
+    local, enemy, ally = snapshot["allPlayers"]
+    local.update(team="CHAOS", level=17)
+    enemy["team"] = "ORDER"
+    ally.update(team="CHAOS", items=[{"itemID": 1058}, {"itemID": 1058, "count": 5}])
+    snapshot["allPlayers"] = [
+        enemy,
+        {"team": "ORDER", "championId": 999999, "items": [{"itemID": 1001}]},
+        ally,
+        {"team": "CHAOS", "championId": 22, "items": [{"itemID": 999999}]},
+        local,
+        {"team": "ORDER", "championName": "Ashe", "riotId": "private#123",
+         "items": [None, {"itemID": "3031", "displayName": "private"}, {"itemID": True},
+                   {"itemID": 999999}, {"itemID": 1042}]},
+        {"team": "ORDER", "championId": 12, "items": [{"itemID": 1001}] * 17},
+        {"team": "NEUTRAL", "championId": 4, "items": [{"itemID": 3084}]},
+    ]
+    assert live.parse_live(snapshot, "51", store()) == {
+        "gold": 875.5, "items": ["1038", "1042", "1042"], "level": 18, "game_time": 630,
+        "allies": ["1", "22"], "ally_items": [["1058", "1058"], []],
+        "enemies": ["50", "22", "12"], "enemy_items": [[], ["3031", "1042"], []],
+        "augments": [], "result": "win",
+    }
+
+
+def test_known_context_survives_missing_local_inventory(snapshot):
+    local, enemy, ally = snapshot["allPlayers"]
+    local.pop("items")
+    local["level"] = 1
+    snapshot["activePlayer"]["level"] = False
+    snapshot["gameData"] = {"gameTime": 0.0}
+    enemy["items"] = [{"itemID": "3084"}]
+    ally["items"] = [{"itemID": 999999}]
+    parsed = live.parse_live(snapshot, "51", store())
+    assert parsed["gold"] is None and not parsed["items"]
+    assert parsed["level"] == 1 and type(parsed["level"]) is int
+    assert parsed["game_time"] == 0 and type(parsed["game_time"]) is int
+    assert parsed["enemy_items"] == [["3084"]]
+    assert parsed["allies"] == ["1"] and "ally_items" not in parsed
+
+
+@pytest.mark.parametrize("level, seconds", [
+    (True, False), (0, -0.01), (22, "55"), (5.5, float("inf")), ("8", float("nan")), (None, None),
+])
+def test_invalid_or_missing_context_is_not_inferred(snapshot, level, seconds):
+    snapshot["activePlayer"]["level"] = level
+    snapshot["gameData"] = {"gameTime": seconds}
+    snapshot["allPlayers"][1].update(level=18, items=[{"itemID": 999999}])
+    snapshot["allPlayers"].pop()
+    parsed = live.parse_live(snapshot, "51", store())
+    assert parsed == {"gold": 875.5, "items": ["1038", "1042", "1042"],
+                      "enemies": ["50"], "allies": [], "result": "win", "augments": []}
 
 
 @pytest.mark.parametrize("value", [True, None, -1, "1000", float("inf"), float("nan")])
@@ -175,3 +235,17 @@ if __name__ == "__main__":
     assert widget._advice is None
     widget.hide()
     assert not block["attempts"]
+
+
+@pytest.mark.parametrize("dead,deaths,valid", [(True, 2, True), (False, 0, True),
+                                                ("no", True, False), (1, -1, False)])
+def test_round_data_only_uses_confirmed_local_player(snapshot, dead, deaths, valid):
+    snapshot["allPlayers"][0].update(isDead=dead, scores={"deaths": deaths})
+    snapshot["allPlayers"][1].update(isDead=True, scores={"deaths": 9})
+    parsed = live.parse_live(snapshot, "51", store())
+    if valid:
+        assert parsed["is_dead"] is dead and parsed["deaths"] == deaths
+    else:
+        assert "is_dead" not in parsed and "deaths" not in parsed
+    other = live.parse_live(snapshot, "50", store())
+    assert "is_dead" not in other and "deaths" not in other

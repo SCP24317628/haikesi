@@ -12,7 +12,7 @@ def test_invalid_migrated_settings_cannot_break_startup(tmp_path):
     path = tmp_path / "settings.json"
     path.write_text(json.dumps(bad), encoding="utf-8")
     settings = Settings(tmp_path)
-    assert settings.get("hotkey") == "F7" and settings.get("game_root") == ""
+    assert "hotkey" not in settings.values and settings.get("game_root") == ""
     assert settings.get("auto_update") and settings.get("paused")
     assert settings.get("manual_hero") == "" and not settings.get("manual_mode")
     assert json.loads(path.read_bytes()) == bad
@@ -26,9 +26,12 @@ def test_valid_migrated_settings_and_non_ascii_location(tmp_path):
                 paused=False, manual_mode=True)
     (home / "settings.json").write_text(json.dumps(data), encoding="utf-8")
     settings = Settings(home)
+    assert json.loads(settings.path.read_bytes()) == data
+    data.pop("hotkey")
     assert settings.values == dict(data, manual_mode=False)
-    settings.set("hotkey", "F10")
-    assert Settings(home).get("hotkey") == "F10"
+    settings.set("paused", True)
+    assert Settings(home).values == dict(data, manual_mode=False, paused=True)
+    assert "hotkey" not in json.loads(settings.path.read_bytes())
 
 
 def test_fallback_when_appdata_creates_but_cannot_replace(tmp_path, monkeypatch):

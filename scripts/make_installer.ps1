@@ -34,13 +34,18 @@ $app = Join-Path $BuildDirectory 'portable\Haikesi'
 $archive = Join-Path $BuildDirectory 'archives'
 $exe = Get-Item -LiteralPath (Join-Path $app 'Haikesi.exe')
 $version = $exe.VersionInfo.ProductVersion
-if ($version -notmatch '^\d+\.\d+\.\d+$') { throw 'Expected a release version' }
+if ($version -cnotmatch '^[0-9]+\.[0-9]+\.[0-9]+(?:-rc\.[1-9][0-9]*)?$') { throw 'Expected a release version' }
 $zip = Join-Path $archive "Haikesi-$version-win-x64.zip"
 $hash = (Get-FileHash -LiteralPath $zip).Hash
 foreach ($check in 'archive','portable-matrix') {
     $result = Get-Content -LiteralPath (Join-Path $BuildDirectory "verification\$check.json") -Raw -Encoding UTF8 | ConvertFrom-Json
     if (!$result.passed -or $hash -ne $result.archive_sha256 -or $version -ne $result.version) {
         throw "Required distribution check did not pass: $check"
+    }
+    if ($check -eq 'archive') {
+        # Already validated against the release number by check_archive.py.
+        $windowsVersion = $result.file_version
+        if ($windowsVersion -notmatch '^[0-9]{1,5}(\.[0-9]{1,5}){3}$') { throw 'Invalid Windows version' }
     }
 }
 if (!$InnoCompiler) {
@@ -60,6 +65,11 @@ if (Test-Path -LiteralPath $source) { throw 'Installer staging directory already
 [IO.Compression.ZipFile]::ExtractToDirectory($zip, $source)
 $staged = Join-Path $source "Haikesi-$version-win-x64"
 $stagedExe = Join-Path $staged 'Haikesi.exe'
+$appInfo = (Get-Item -LiteralPath $stagedExe).VersionInfo
+$appFixed = @($appInfo.FileMajorPart, $appInfo.FileMinorPart, $appInfo.FileBuildPart, $appInfo.FilePrivatePart) -join '.'
+if ($appInfo.ProductVersion -cne $version -or $appInfo.FileVersion -cne $version -or $appFixed -ne $windowsVersion) {
+    throw 'Staged executable version mismatch'
+}
 if ($certificate) {
     # Only sign the installation copy. The verified portable ZIP stays unchanged.
     $inventory = Join-Path $staged '_internal\FILES.sha256'
@@ -74,13 +84,14 @@ if ($certificate) {
     Write-Output 'No signing certificate requested. Building an unsigned installer.'
 }
 $script = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..\packaging\Haikesi.iss')).Path
-& $compiler '/Q' "/DAppVersion=$version" "/DAppSource=$staged" "/O$archive" $script
+& $compiler '/Q' "/DAppVersion=$version" "/DWindowsVersion=$windowsVersion" "/DAppSource=$staged" "/O$archive" $script
 if ($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath $setup)) { throw 'Installer compilation failed' }
 if ($certificate) { Set-HaikesiReleaseSignature -File $setup }
 $info = (Get-Item -LiteralPath $setup).VersionInfo
 $numericVersion = @($info.ProductMajorPart, $info.ProductMinorPart, $info.ProductBuildPart, $info.ProductPrivatePart) -join '.'
 $fileVersion = @($info.FileMajorPart, $info.FileMinorPart, $info.FileBuildPart, $info.FilePrivatePart) -join '.'
-if ($numericVersion -ne "$version.0" -or $fileVersion -ne "$version.0" -or $info.ProductVersion.Trim() -ne "$version.0") {
+if ($numericVersion -ne $windowsVersion -or $fileVersion -ne $windowsVersion -or
+    $info.ProductVersion.Trim() -cne $version -or $info.FileVersion.Trim() -cne $version) {
     throw 'Installer version mismatch'
 }
 $digest = (Get-FileHash -LiteralPath $setup).Hash.ToLowerInvariant()

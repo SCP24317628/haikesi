@@ -1,21 +1,24 @@
-"""Read-only champion-select previews. The widget never changes a game selection."""
+"""Champion-select previews and the explicit team report action. Never changes picks."""
 from __future__ import annotations
 
 from html import escape
 
-from PySide6.QtCore import Qt, QSize, QSignalBlocker
-from PySide6.QtGui import QBrush, QColor, QIcon, QPixmap
-from PySide6.QtWidgets import (QHBoxLayout, QHeaderView, QLabel, QLineEdit, QTextBrowser,
+from PySide6.QtCore import Qt, QSize, QSignalBlocker, Signal
+from PySide6.QtGui import QBrush, QColor, QIcon, QTextCharFormat, QTextCursor
+from PySide6.QtWidgets import (QHBoxLayout, QHeaderView, QLabel, QLineEdit, QPushButton, QTextBrowser,
                                QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget)
 
+from .draft_advice import ROLES, bench_order, keystone_hint, lineup, primary_roles
+from .draft_chat import KEY as REPORT_KEY, ready
+from .quickplay import quickplay
+from .hero_search import HeroSearch
 from .pentakill import priority_for, spell_names
+from .presentation import CARD, CYAN, GOLD, MUTED, TEXT, artwork, heading, recommendations
 from .recommendation import top_augments
 from .runtime import percent
 from .strategy import STYLES, tags
 
 
-_ROLES = {"tank": "坦克", "fighter": "战士", "marksman": "射手", "mage": "法师",
-          "support": "辅助", "assassin": "刺客"}
 _COLORS = {"S": "#ff7078", "A": "#f6c35d", "B": "#68df9c", "C": "#c3cedd", "—": "#9ba9bb"}
 _TIER_HELP = "助手按腾讯英雄榜排名分档，S 前 10%，A 至 30%，B 至 60%，其余为 C。"
 
@@ -53,8 +56,11 @@ def _style(roles, top, equipment):
 
 class DraftPanel(QWidget):
     """Selection and browsing have their own state, separate from MainWindow.hero."""
-    def __init__(self, store):
+    report_requested = Signal()
+
+    def __init__(self, store, *, pure_mode=False):
         super().__init__()
+        self.pure_mode = pure_mode
         self.store = store
         self._key = self._version = None
         self._icons = {}
@@ -67,15 +73,57 @@ class DraftPanel(QWidget):
         self.status = QLabel()
         self.status.setTextFormat(Qt.TextFormat.PlainText)
         self.status.setWordWrap(True)
-        self.status.setStyleSheet("color:#f3cf88;font-weight:600;padding:2px")
+        self.status.setStyleSheet(f"color:{GOLD};background:{CARD};border-left:3px solid {CYAN};"
+                                  "font-weight:600;padding:8px 10px")
         outer.addWidget(self.status)
+        self.report_bar = QWidget()
+        self.report_bar.hide()
+        bar = QHBoxLayout(self.report_bar)
+        bar.setContentsMargins(0, 1, 0, 1)
+        self.report_status = QLabel()
+        self.report_status.setTextFormat(Qt.TextFormat.PlainText)
+        self.report_status.setWordWrap(True)
+        self.report_status.setObjectName("muted")
+        bar.addWidget(self.report_status, 1)
+        self.report_detail_button = QPushButton("查看简报")
+        self.report_detail_button.setObjectName("link")
+        self.report_detail_button.setToolTip("仅在助手内查看详细战绩，不会再发消息")
+        self.report_detail_button.setCheckable(True)
+        self.report_detail_button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.report_detail_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.report_detail_button.toggled.connect(self._toggle_report_detail)
+        self.report_detail_button.hide()
+        bar.addWidget(self.report_detail_button)
+        self.report_button = QPushButton("发送到队聊")
+        self.report_button.setObjectName("primary")
+        self.report_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.report_button.setToolTip("发送一条战绩简报，己方全队可见。详细版仅在助手内查看。")
+        self.report_button.clicked.connect(self.report_requested)
+        bar.addWidget(self.report_button)
+        outer.addWidget(self.report_bar)
+        self._report_detail_key = None
+        self.report_detail = QTextBrowser()
+        self.report_detail.setAccessibleName("选人战绩简报详情")
+        self.report_detail.setOpenLinks(False)
+        self.report_detail.setOpenExternalLinks(False)
+        self.report_detail.setTextInteractionFlags(Qt.TextInteractionFlag.NoTextInteraction)
+        self.report_detail.setContextMenuPolicy(Qt.ContextMenuPolicy.NoContextMenu)
+        self.report_detail.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.report_detail.setStyleSheet(f"QTextBrowser{{background:{CARD};color:{TEXT};"
+                                        f"border:1px solid #244657;border-left:3px solid {GOLD};padding:4px 7px}}")
+        self.report_detail.hide()
+        outer.addWidget(self.report_detail, 1)
+        self._report_enabled, self._report_registered, self._report_games = True, True, 50
+        self._report_busy = self._report_ready = False
+        self._report_key = None
+        self._report_message = ""
         body = QHBoxLayout()
-        outer.addLayout(body, 1)
+        outer.addLayout(body, 2)
         left = QVBoxLayout()
-        body.addLayout(left, 2)
+        body.addLayout(left, 1)
         self.search = QLineEdit()
         self.search.setClearButtonEnabled(True)
-        self.search.setPlaceholderText("搜索全部英雄 / 拼音")
+        self.search.setPlaceholderText("英雄名、称号、俗称或拼音")
         self.search.setAccessibleName("搜索英雄，仅用于预览")
         self.search.textChanged.connect(self._populate)
         left.addWidget(self.search)
@@ -86,39 +134,115 @@ class DraftPanel(QWidget):
         self.list.setRootIsDecorated(False)
         self.list.setUniformRowHeights(True)
         self.list.setItemsExpandable(False)
-        self.list.setIconSize(QSize(24, 24))
+        self.list.setIconSize(QSize(29, 29))
         self.list.setMinimumWidth(166)
         self.list.header().setStretchLastSection(False)
         self.list.header().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
         self.list.header().setSectionResizeMode(1, QHeaderView.ResizeMode.Fixed)
         self.list.setColumnWidth(1, 32)
         self.list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self.list.setStyleSheet("QTreeWidget{background:#151e2a;border:0;outline:0}"
-                                "QTreeWidget::item{height:30px;padding:0 4px}"
-                                "QTreeWidget::item:selected{background:#334761;color:#fff}"
-                                "QTreeWidget::item:hover{background:#25384c}")
+        self.list.setStyleSheet("QTreeWidget{background:#071522;border:1px solid #244657;outline:0}"
+                                "QTreeWidget::item{height:38px;padding:0 4px;border-bottom:1px solid #112c3c}"
+                                "QTreeWidget::item:hover{background:#123043}"
+                                "QTreeWidget::item:selected{background:#195066;color:#f0f3ed}")
         self.list.currentItemChanged.connect(self._preview)
+        self._last_query = ""
         left.addWidget(self.list, 1)
         self.preview = QTextBrowser()
         self.preview.setOpenLinks(False)
         self.preview.setOpenExternalLinks(False)
-        self.preview.setStyleSheet("QTextBrowser{background:#151e2a;border:0;padding:7px}")
-        body.addWidget(self.preview, 3)
-        footer = QLabel("点击英雄仅预览，不会换人。助手分档依据腾讯英雄榜，悬停查看规则。")
+        self.preview.setStyleSheet("QTextBrowser{background:#071522;border:0;padding:0 3px}")
+        body.addWidget(self.preview, 2)
+        footer = QLabel("点头像只预览，不会换人。字母评级按腾讯英雄榜名次划分。" if self.pure_mode else "点头像只预览，不会换人。补位按主要定位判断，字母评级看腾讯英雄榜。")
         footer.setObjectName("muted")
         footer.setWordWrap(True)
         footer.setToolTip(_TIER_HELP)
-        outer.addWidget(footer)
+        foot = QHBoxLayout()
+        foot.addWidget(footer, 1)
+        self.guide = QPushButton("查看英雄攻略  ›")
+        self.guide.setObjectName("link")
+        self.guide.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.guide.hide()
+        foot.addWidget(self.guide)
+        outer.addLayout(foot)
         self.refresh(None)
+
+    def set_report_detail(self, text):
+        """Keep only the current selection's detailed report, collapsed until requested."""
+        self.report_detail_button.setChecked(False)
+        self.report_detail.clear()
+        if not (self._report_enabled and self._report_detail_key and text and text.strip()):
+            self.report_detail_button.hide()
+            return
+        self.report_detail.setPlainText(text)
+        document = self.report_detail.document()
+        for index in range(document.blockCount()):
+            block = document.findBlockByNumber(index)
+            if index and not block.text().startswith(("阵容分析", "搭配建议")):
+                continue
+            cursor = QTextCursor(block)
+            cursor.select(QTextCursor.SelectionType.BlockUnderCursor)
+            style = QTextCharFormat()
+            style.setForeground(QColor(CYAN if index else GOLD))
+            cursor.mergeCharFormat(style)
+        # Keep the preview usable on small windows. Longer reports scroll independently.
+        self.report_detail.setMaximumHeight(self.report_detail.fontMetrics().lineSpacing() * document.blockCount() + 26)
+        self.report_detail.verticalScrollBar().setValue(0)
+        self.report_detail_button.show()
+
+    def _toggle_report_detail(self, expanded):
+        self.report_detail_button.setText("收起简报" if expanded else "查看简报")
+        self.report_detail.setVisible(expanded)
+
+    def configure_report(self, enabled, registered, games):
+        if not enabled or games != self._report_games:
+            self.set_report_detail("")
+        self._report_enabled, self._report_registered, self._report_games = enabled, registered, games
+        if not enabled or not self._report_busy:
+            self.report_feedback("")
+
+    def set_report_shortcut(self, registered):
+        if registered != self._report_registered:
+            self._report_registered = registered
+            if not self._report_busy:
+                self.report_feedback("")
+
+    def report_feedback(self, text, busy=False):
+        self._report_message, self._report_busy = text, busy
+        self.report_bar.setVisible(self._report_key is not None and self._report_enabled)
+        self.report_button.setEnabled(self._report_enabled and self._report_ready and not busy)
+        self.report_button.setText("正在查询…" if busy else "发送到队聊")
+        shortcut = REPORT_KEY if self._report_registered else "快捷键被占用，请点右侧按钮"
+        hint = (f"{shortcut}　近 {self._report_games} 场战绩简报 · 全队可见"
+                if self._report_ready else "正在等待本局选人队聊和己方阵容就绪")
+        self.report_status.setText(text or hint)
 
     def refresh(self, state):
         selecting = bool(state and state.phase == "ChampSelect" and state.is_hex)
+        report_key = (state.game_root, state.game_id, state.queue_id, state.draft_room) if selecting else None
+        changed = report_key != self._report_key
+        self._report_key = report_key
+        report_ready = bool(selecting and ready(state))
+        # A chat room may stay open even after a hero swap or a change in seats.
+        detail_key = (report_key, state.custom_game, state.draft_seats, state.hero_id,
+                      tuple(state.team_ids)) if report_ready else None
+        if detail_key != self._report_detail_key:
+            self._report_detail_key = detail_key
+            self.set_report_detail("")
+        if changed or self._report_ready != report_ready:
+            self._report_ready = report_ready
+            self.report_feedback("" if changed else self._report_message, self._report_busy and not changed)
         team = tuple(dict.fromkeys(map(str, state.team_ids))) if selecting else ()
         bench = tuple(dict.fromkeys(str(k) for k in state.bench_ids if str(k) not in team)) if selecting else ()
         local = str(state.hero_id) if selecting and state.hero_id else None
         version = tuple(self.store.metadata(k).get("sha256")
                         for k in ("heroes", "hero_rank", "augments", "items"))
-        key = (version, selecting, team, bench, local, state.game_id if selecting else "")
+        # Partner ranks can be refreshed independently of the static hero dictionary.
+        relevant = (*bench, local) if not self.pure_mode and local and len(team) == 5 else ()
+        dates = tuple(self.store.metadata("hero_" + i).get("sha256")
+                      for i in relevant if i.isascii() and i.isdecimal() and not i.startswith("0"))
+        key = (version, selecting, team, bench, local, dates, state.game_id if selecting else "")
+        self.guide.setVisible(not (state and (state.hero_id or state.in_game or state.phase in ("ChampSelect", "GameStart", "Reconnect"))))
         if key == self._key:
             if self.preview_id and self._detail_key != self._detail_version():
                 self._show_details()
@@ -126,9 +250,11 @@ class DraftPanel(QWidget):
         if self._version != version:
             self.heroes = self.store.heroes()
             self.ranks = self.store.hero_rank()
+            self.index = HeroSearch(self.heroes, order=lambda hid: self._rank(hid) or 100000)
             self.augments = self.store.augments()
             self.items = self.store.items()
             self.roles = tags(self.store, "heroes", "hero", "heroId", "roles")
+            self.primary = primary_roles(self.store)
             self.equipment = tags(self.store, "items", "items", "itemId", "types")
             self._icons.clear()
             self._version = version
@@ -140,17 +266,44 @@ class DraftPanel(QWidget):
             self.preview_id = local
         self._key, self.selecting = key, selecting
         self.team, self.bench, self.local = team, bench, local
+        partners = {}
+        for i in relevant:
+            if i in self.heroes:
+                rows = self.store.hero_detail(i).get("partners", ())
+                partners[i] = [p["hero"] for p in sorted(rows, key=lambda p: p.get("rank") or 999)
+                               if p.get("rank") and p.get("hero") in self.heroes]
+        known = {k: self.primary[k] for k in (*team, *bench) if k in self.heroes and k in self.primary}
+        self.fits = {} if self.pure_mode else lineup(team, bench, local, known, partners)
+        self.ordered = bench_order(bench, self.fits, self.ranks)
+        self.suggested = None
         if not selecting:
-            self.status.setText("英雄预览　进入海克斯大乱斗选人后，自动同步队伍和备选席")
-        elif not team:
-            self.status.setText("选人中　等待队友确定英雄")
-        elif any(not self.roles.get(i) for i in team):
-            self.status.setText("选人中　部分英雄定位待更新")
+            hint = "英雄预览　进入海克斯大乱斗选人后，自动同步队伍和备选席"
+        elif self.pure_mode:
+            hint = "选人中　点头像查看英雄资料、搭档和常见装备"
+        elif len(team) != 5 or local not in team:
+            hint = "选人中　等队伍选齐后推荐补位，点头像可先看连招和出装"
+        elif not self.fits:
+            hint = "选人中　部分英雄定位待更新，暂不推荐换人"
         else:
-            missing = gaps(team, self.roles)
-            hint = "可补 " + "、".join(missing) if missing else "坦克、射手、法师和辅助均已覆盖"
-            self.status.setText(f"当前阵容　{hint}　·　备选 {len(bench)} 人")
+            missing = gaps(team, {i: {self.primary[i]} for i in team})
+            hint = "当前阵容　" + ("可补 " + "、".join(missing) if missing else "坦克、射手、法师和辅助均已覆盖")
+            best = self.ordered[0] if self.ordered else None
+            if best in self.fits and self.fits[best].score > max(0, self.fits[local].score):
+                self.suggested = best
+                hint = f"备选优先　{self.heroes[best]['name']}　·　{self._fit_text(best)}"
+            elif self.fits[local].score > 0:
+                hint += f"　·　可保留 {self.heroes[local]['name']}"
+            elif best in self.fits:
+                hint += "　·　备选没有明显补位优势"
+        self.status.setText(hint)
         self._populate()
+
+    def _fit_text(self, hid):
+        fit = self.fits[hid]
+        if fit.partner:
+            partner = self.heroes[fit.partner]["name"]
+            return f"{fit.reason}，可搭配{partner}"
+        return fit.reason
 
     def _rank(self, hid):
         return self.ranks.get(hid, {}).get("rank")
@@ -158,19 +311,18 @@ class DraftPanel(QWidget):
     def _populate(self):
         query = self.search.text().strip().casefold()
         if query or not self.selecting:
-            ids = [hid for hid, h in self.heroes.items() if not query or query in " ".join(
-                str(h.get(k, "")) for k in ("name", "nick", "alias", "keywords")).casefold()]
-            ids.sort(key=lambda k: self._rank(k) or 100000)
+            ids = self.index.find(query)
             groups = [("搜索结果" if query else "全部英雄", ids)]
         else:
-            groups = [("己方英雄", self.team), ("备选席", self.bench)]
+            groups = [("己方英雄", self.team), ("备选席", self.ordered)]
         selected = first = mine = None
         with QSignalBlocker(self.list):
             self.list.clear()
             for title, ids in groups:
                 heading = QTreeWidgetItem(self.list, [f"{title}  {len(ids)}"])
                 heading.setFlags(Qt.ItemFlag.ItemIsEnabled)
-                heading.setForeground(0, QBrush(QColor("#a1bacf")))
+                heading.setForeground(0, QBrush(QColor(GOLD)))
+                heading.setBackground(0, QBrush(QColor(CARD)))
                 heading.setFirstColumnSpanned(True)
                 for hid in ids:
                     h = self.heroes.get(hid, {})
@@ -178,15 +330,23 @@ class DraftPanel(QWidget):
                     name = h.get("name") or f"英雄 {hid}"
                     if self.local == hid:
                         name += " · 我"
+                    elif hid == self.suggested:
+                        name = "优先 · " + name
                     row = QTreeWidgetItem(heading, [name, grade])
+                    if hid == self.suggested:
+                        row.setForeground(0, QBrush(QColor(CYAN)))
                     row.setData(0, Qt.ItemDataRole.UserRole, hid)
                     row.setForeground(1, QBrush(QColor(_COLORS[grade])))
-                    row.setToolTip(0, name)
+                    font = row.font(1)
+                    font.setBold(True)
+                    row.setFont(1, font)
+                    row.setTextAlignment(1, Qt.AlignmentFlag.AlignCenter)
+                    row.setToolTip(0, name + ("　" + self._fit_text(hid) if hid in self.fits else ""))
                     row.setToolTip(1, _TIER_HELP)
-                    if self.selecting and not query and h.get("icon"):
+                    if h.get("icon"):
                         if hid not in self._icons:
                             path = self.store.icon_path(h["icon"])
-                            self._icons[hid] = QIcon(QPixmap(str(path))) if path else QIcon()
+                            self._icons[hid] = QIcon(str(path)) if path else QIcon()
                         row.setIcon(0, self._icons[hid])
                     if first is None:
                         first = row
@@ -195,11 +355,14 @@ class DraftPanel(QWidget):
                     if hid == self.preview_id:
                         selected = row
                 heading.setExpanded(True)
-            self.list.setCurrentItem(selected or mine or first)
-        self._preview(selected or mine or first)
+            choice = first if query and query != self._last_query else selected or mine or first
+            self.list.setCurrentItem(choice)
+        self._last_query = query
+        self._preview(choice)
 
     def _preview(self, row, previous=None):
         self.preview_id = row.data(0, Qt.ItemDataRole.UserRole) if row else None
+        self.guide.setEnabled(self.preview_id in self.heroes)
         self._show_details()
 
     def _detail_version(self):
@@ -211,35 +374,60 @@ class DraftPanel(QWidget):
         hid = self.preview_id
         self._detail_key = self._detail_version()
         if not hid or hid not in self.heroes:
-            self.preview.setPlainText("英雄资料待更新" if hid else "请搜索或点击英雄查看预览")
+            hint = "没找到英雄，试试英雄名、称号或俗称。" if self.search.text().strip() else "请搜索或点击英雄查看预览"
+            self.preview.setPlainText("英雄资料待更新" if hid else hint)
             return
         hero = self.heroes[hid]
         rank = self.ranks.get(hid, {})
         grade = draft_tier(rank.get("rank"), len(self.ranks))
         roles = self.roles.get(hid, frozenset())
-        tags_text = " / ".join(value for k, value in _ROLES.items() if k in roles) or "定位待更新"
+        tags_text = " / ".join(value for k, value in ROLES.items() if k in roles) or "定位待更新"
         detail = self.store.hero_detail(hid)
         top = top_augments(self.store, hid, detail)
         core = next((r["items"] for r in detail.get("builds", {}).get("core", []) if r.get("items")), [])
         equipment = set().union(*(self.equipment.get(i, ()) for i in core))
-        style = _style(roles, top, equipment)
+        style = None if self.pure_mode else _style(roles, top, equipment)
         # A bench preview replaces my pick. A teammate preview includes me.
         others = tuple(i for i in self.team if i != hid and (hid in self.team or i != self.local))
         teammates = [p for p in detail.get("partners", []) if p.get("hero") in others and p.get("rank")]
         teammates.sort(key=lambda p: p["rank"])
-        parts = [f'<span style="font-size:18px;color:{_COLORS[grade]}"><b>{grade}　{escape(hero["name"])}</b></span>'
-                 f'　<span style="color:#a5bdd4">{tags_text}</span>',
-                 f'<p>腾讯英雄榜　#{rank.get("rank") or "—"}　胜率 {percent(rank.get("win"))}</p>']
+        parts = [f'<table width="100%" cellspacing="0" cellpadding="6"><tr bgcolor="{CARD}">'
+                 f'<td width="56">{artwork(self.store, hero, 54)}</td>'
+                 f'<td style="vertical-align:middle"><b style="color:{TEXT};font-size:18px">{escape(hero["name"])}</b>'
+                 f'<br><span style="color:{MUTED}">{tags_text}</span></td>'
+                 f'<td align="right" style="vertical-align:middle"><b style="color:{_COLORS[grade]};font-size:24px">{grade}</b>'
+                 f'&nbsp;&nbsp;</td></tr></table>'
+                 f'<p style="color:{MUTED};margin:6px">腾讯英雄榜&nbsp;&nbsp;<b style="color:{GOLD}">#{rank.get("rank") or "—"}</b>'
+                 f'&nbsp;&nbsp;&nbsp;胜率&nbsp;&nbsp;<b style="color:{CYAN}">{percent(rank.get("win"))}</b></p>']
 
         def line(label, value):
-            parts.append(f'<p><b style="color:#edca89">{label}</b>　{escape(value)}</p>')
+            parts.append(f'<p style="margin:8px 4px;color:{TEXT}"><b style="color:{GOLD}">{label}</b>'
+                         f'&nbsp;&nbsp;&nbsp;{escape(value)}</p>')
 
-        if others and (hid in self.bench or hid == self.local):
-            before = gaps(others, self.roles)
-            after = gaps((*others, hid), self.roles)
-            filled = [role for role in before if role not in after] if roles else []
-            if filled:
-                line("阵容补位", "、".join(filled))
+        if hid in self.fits:
+            reason = self.fits[hid].reason
+            if hid != self.local and self.primary[hid] != self.primary[self.local]:
+                role = self.primary[self.local]
+                if role in ("tank", "support", "mage", "marksman") and not any(
+                        self.primary[i] == role for i in self.team if i != self.local):
+                    reason += f" · 换后会缺{ROLES[role]}"
+            line("阵容补位", reason)
+        combo, fight = quickplay(hid)
+        if combo:
+            line("连招技巧", combo)
+        if fight:
+            line("玩法提示", fight)
+        skills = [r for r in detail.get("skills", []) if sorted(r.get("max", [])) == list("EQW")
+                  and type(r.get("pick")) in (float, int) and 0 < r["pick"] <= 1]
+        if hid == "523":
+            line("加点说明", "升级提升属性，换枪后主手技能随之改变")
+        elif skills:
+            preferred = max(skills, key=lambda r: r["pick"])
+            line("常规加点", " → ".join(preferred["max"]) + "　选取率 " + percent(preferred["pick"]))
+        else:
+            line("常规加点", "暂缺")
+        if hint := keystone_hint(detail, self.augments):
+            line("局内基石", hint)
         if teammates:
             line("队内搭档", "、".join(f'{self.heroes.get(p["hero"], {}).get("name", "—")}（搭档榜第{p["rank"]}）'
                                       for p in teammates[:2]))
@@ -248,21 +436,25 @@ class DraftPanel(QWidget):
             line("搭档参考", "、".join(allies[:3]) or "暂无搭档数据")
         if style:
             line("助手流派", style.name + " · " + style.tip)
-        elif core:
+        elif core and not self.pure_mode:
             line("助手流派", tags_text + " · 围绕核心装备成型")
-        line("核心强化", "、".join(self.augments.get(i, {}).get("name", f"强化 {i}") for i in top) or "暂无排名")
-        line("核心装备", "、".join(self.items.get(i, {}).get("name", f"ID {i}") for i in core) or "暂无装备数据")
-        skills = [r for r in detail.get("skills", []) if sorted(r.get("max", [])) == list("EQW")
-                  and type(r.get("pick")) in (float, int) and 0 < r["pick"] <= 1]
-        if hid == "523":
-            line("加点说明", "升级提升属性，换枪后主手技能随之改变")
-            line("玩法提示", "留好荧焰打密集阵容，坠明能留住追击目标")
-        elif skills:
-            preferred = max(skills, key=lambda r: r["pick"])
-            line("常规加点", " → ".join(preferred["max"]) + "　选取率 " + percent(preferred["pick"]))
+        parts.extend([heading("核心强化"), recommendations(self.store, top, self.augments) or "暂无排名"])
+        if core:
+            parts.append(heading("核心装备"))
+            parts.append('<table width="100%" cellspacing="4" cellpadding="4"><tr>')
+            for key in core:
+                item = self.items.get(key, {})
+                title = escape(item.get("name") or f"未知装备 {key}")
+                parts.append(f'<td bgcolor="{CARD}" align="center" style="color:{TEXT}">'
+                             f'{artwork(self.store, item, 32)}<br>{title}</td>')
+            parts.append('</tr></table>')
         else:
-            line("常规加点", "暂缺")
+            line("核心装备", "暂无装备数据")
+        if self.pure_mode:
+            line("五杀摇滚", "在「专项统计」选择此英雄，可查看各技能的持有战绩。")
+            self.preview.setHtml("".join(parts))
+            return
         order, tip = priority_for(hid)
         if tip:
-            line("玩法提示", f'{order[0]} {spell_names(hid).get(order[0], "")} · {tip}')
+            line("五杀摇滚", f'{" → ".join(order)} · {spell_names(hid).get(order[0], "")} · {tip}')
         self.preview.setHtml("".join(parts))

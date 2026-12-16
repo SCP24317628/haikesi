@@ -5,8 +5,39 @@ from pathlib import Path
 
 import pytest
 
+from haikesi import __version__, windows_version
 from haikesi.main import _verify_install
+from scripts.check_archive import Failure, archive_version
 from scripts.package_release import test_summary as read_results
+
+
+@pytest.mark.parametrize("release,expected", [
+    ("2.9.19", (2, 9, 19, 0)), ("3.0.0-rc.1", (2, 65535, 65535, 1)),
+    ("3.0.0", (3, 0, 0, 0)), ("3.0.1-rc.2", (3, 0, 0, 2)),
+    ("3.1.0-rc.12", (3, 0, 65535, 12)), ("65535.65535.65535", (65535, 65535, 65535, 0)),
+])
+def test_release_tag_archive_and_windows_version_agree(release, expected):
+    assert windows_version(release) == expected
+    assert archive_version(f"Haikesi-{release}-win-x64.zip") == (release, ".".join(map(str, expected)))
+
+
+def test_setup_upgrade_order_and_current_archive():
+    ordered = ["2.9.19", "3.0.0-rc.1", "3.0.0-rc.2", "3.0.0-rc.10",
+               "3.0.0", "3.0.1-rc.1", "3.0.1", "3.1.0-rc.1", "3.1.0"]
+    versions = list(map(windows_version, ordered))
+    assert all(left < right for left, right in zip(versions, versions[1:]))
+    assert archive_version(f"Haikesi-{__version__}-win-x64.zip")[0] == __version__
+
+
+@pytest.mark.parametrize("bad", [
+    "3.0", "v3.0.0", "03.0.0", "3.65536.0", "3.0.0-rc.0", "3.0.0-rc.01",
+    "3.0.0-rc.65536", "3.0.0-rc.1\n", "3.0.0-rc.1+local", "0.0.0-rc.1",
+])
+def test_invalid_windows_release_is_rejected(bad):
+    with pytest.raises(ValueError):
+        windows_version(bad)
+    with pytest.raises(Failure, match="archive_name"):
+        archive_version(f"Haikesi-{bad}-win-x64.zip")
 
 
 @pytest.fixture

@@ -1,4 +1,4 @@
-; Per-user installation. Keep AppId stable so newer releases reuse the same uninstaller.
+﻿; Per-user installation. Keep AppId stable so newer releases reuse the same uninstaller.
 #ifndef AppSource
   #error Supply AppSource from scripts/make_installer.ps1
 #endif
@@ -15,8 +15,10 @@ AppPublisher=SCP24317628
 AppPublisherURL={#Home}
 AppSupportURL={#Home}/issues
 AppUpdatesURL={#Home}/releases/latest
-VersionInfoVersion={#AppVersion}.0
-VersionInfoProductVersion={#AppVersion}.0
+VersionInfoVersion={#WindowsVersion}
+VersionInfoProductVersion={#WindowsVersion}
+VersionInfoTextVersion={#AppVersion}
+VersionInfoProductTextVersion={#AppVersion}
 VersionInfoDescription={#AppTitle} 安装程序
 VersionInfoProductName={#AppTitle}
 VersionInfoCompany=SCP24317628
@@ -25,7 +27,7 @@ UsePreviousAppDir=yes
 UsePreviousTasks=yes
 DisableProgramGroupPage=yes
 DisableWelcomePage=no
-DisableDirPage=auto
+DisableDirPage=no
 DisableReadyPage=yes
 DisableStartupPrompt=yes
 PrivilegesRequired=lowest
@@ -57,13 +59,13 @@ Name: "zhcn"; MessagesFile: "ChineseSimplified.isl"
 
 [Messages]
 WelcomeLabel1=安装海克斯助手
-WelcomeLabel2=为国服海克斯大乱斗提供强化推荐和商店出装参考。%n%n仅为当前用户安装，包含中文识别模型和离线数据。请选择本机用户目录，无需管理员权限。%n%n升级前请退出助手。升级后会保留你的设置和缓存。
+WelcomeLabel2=海克斯大乱斗纯净版 {#AppVersion}%n%n选人时，英雄胜率自动显示，仅自己可见。%n按 F6 发送战绩简报到己方队聊，全队可见。仅在选人按过 F6 且确认发送失败时，开局才会尝试补发一次。%n%n升级前请先退出助手，选择原安装目录。设置和战绩会保留。%n%n含 AramHex 专项统计，仅供非商业使用。
 WizardSelectTasks=快捷方式
-SelectTasksDesc=选择打开助手的方式
-SelectTasksLabel2=安装后可在开始菜单中找到海克斯助手。你还可以选择在桌面创建快捷方式，点击“安装”开始。
+SelectTasksDesc=需要桌面快捷方式吗？
+SelectTasksLabel2=安装后可从开始菜单打开海克斯助手。想从桌面启动，请勾选下方选项，再点“安装”。
 FinishedHeadingLabel=安装完成
-FinishedLabel=建议在选人前打开海克斯助手。按 P 打开商店查看出装，按 F7 查看英雄优选、五杀摇滚强化建议和常规加点。
-ConfirmUninstall=确定要卸载 %1 吗？%n%n将移除已安装的程序和快捷方式，保留个人设置和数据缓存。
+FinishedLabel=按住 Tab 看记分板，右侧同时显示英雄优选、下一轮品质概率和强化联动。松开 Tab 即收起。%n%n按 P 打开商店，上方看常规出装。拿到「命运之武器」后，左侧另列首件装备。五杀摇滚的胜率直接显示在技能候选卡上。%n%n局内发简报时，先关闭聊天框再按 F6，发送期间请勿操作键盘或剪贴板。按 Esc 可取消。
+ConfirmUninstall=确定要卸载 %1 吗？%n%n将移除程序和快捷方式，保留你的设置、缓存和本机战绩。
 
 [Tasks]
 Name: "desktopicon"; Description: "在桌面创建快捷方式"
@@ -91,7 +93,7 @@ begin
      not FileExists(Target + '_uninstall\unins000.dat') then
     Result := '此目录已包含其他程序或绿色版。请选择新的安装目录，避免覆盖原文件。'
   else if GetPackedVersion(Target + 'Haikesi.exe', PreviousVersion) and
-      StrToVersion('{#AppVersion}.0', NewVersion) and
+      StrToVersion('{#WindowsVersion}', NewVersion) and
       (ComparePackedVersion(PreviousVersion, NewVersion) > 0) then
     Result := '此目录中已有更高版本。请使用最新正式版安装程序，避免覆盖新版本。';
 end;

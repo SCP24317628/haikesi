@@ -42,7 +42,7 @@ def state_dir() -> Path:
     raise PermissionError("无法保存本地状态，请将助手放到可写文件夹后启动。")
 
 
-DEFAULTS = {"auto_update": True, "hotkey": "F7", "game_root": "", "manual_hero": "",
+DEFAULTS = {"auto_update": True, "game_root": "", "manual_hero": "",
             "manual_mode": False, "paused": False}
 
 
@@ -56,8 +56,6 @@ class Settings:
                 for k, default in DEFAULTS.items():
                     value = loaded.get(k)
                     if type(value) is not type(default):
-                        continue
-                    if k == "hotkey" and value not in {f"F{i}" for i in range(6, 13)}:
                         continue
                     if k == "manual_hero" and not (value.isascii() and value.isdigit() and 1 <= len(value) <= 10):
                         continue

@@ -1,0 +1,155 @@
+"""Synthetic draft events and Qt rendering. No live client or chat is used."""
+from dataclasses import replace
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+import pytest
+from PySide6.QtCore import Qt
+from PySide6.QtGui import QImage, QPainter
+from PySide6.QtWidgets import QApplication
+
+from haikesi.data import DataStore
+from haikesi.draft_overlay import draft_rates, draw_rates
+from haikesi.game import DraftSlots, GameClient, GameState
+from haikesi.runtime import percent, resources
+from haikesi.vision import window as win
+from test_draft_chat_ui import ui
+
+
+@pytest.fixture(scope="module")
+def ranks(tmp_path_factory):
+    return DataStore(resources() / "tencent", tmp_path_factory.mktemp("rates"), client=object()).hero_rank()
+
+
+def selection(team=("36",), bench=("54",), **overrides):
+    state = GameState(True, "ChampSelect", "36", list(team), "demo", 2400, True,
+                      draft_slots=DraftSlots(team, bench))
+    return replace(state, **overrides)
+
+
+def test_client_session_preserves_empty_slots_and_updates_with_no_chat(ranks):
+    client = GameClient()
+    client._connection = Mock(root=Path("."))
+    draft = {"localPlayerCellId": 0, "myTeam": [{"cellId": 0, "championId": 36}],
+             "benchChampions": [{"championId": 54}]}
+    data = {"gameId": 42, "queue": {"id": 2400}}
+    mock = {"/lol-gameflow/v1/gameflow-phase": "ChampSelect",
+            "/lol-gameflow/v1/session": {"gameData": data}, "/lol-champ-select/v1/session": draft}
+    with patch.object(client, "_get", side_effect=mock.__getitem__):
+        state = client.poll()
+        assert not state.draft_room and not state.draft_seats
+        first, available = draft_rates(state, ranks)
+        assert first.mine and first.hero == "36" and first.rate == percent(ranks["36"]["win"])
+        assert available.bench and available.hero == "54" and available.rate == percent(ranks["54"]["win"])
+        draft["myTeam"] = [{"cellId": 0, "championId": 54}, {"cellId": 1, "championId": 0},
+                           {"cellId": 2, "championId": 51}]
+        draft["benchChampions"] = [{"championId": 36}, None, {"championId": 115}]
+        state = client.poll()
+        assert state.team_ids == ["54", "51"] and state.bench_ids == ["36", "115"]
+        a, b, c, d = draft_rates(state, ranks)
+        assert [x.hero for x in (a, b, c, d)] == ["54", "51", "36", "115"]
+        assert a.mine and not b.mine and b.y - a.y == 160 and d.x - c.x == pytest.approx(352/3)
+        draft["benchEnabled"] = False
+        assert draft_rates(client.poll(), ranks) == (a, b)
+        draft["gameId"] = 43
+        assert not draft_rates(client.poll(), ranks)
+        draft.update(gameId=42, queueId=450)
+        assert not draft_rates(client.poll(), ranks)
+        draft["queueId"] = 2400
+        mock["/lol-gameflow/v1/gameflow-phase"] = "GameStart"
+        assert client.poll().draft_slots is None
+    client.close()
+
+
+@pytest.mark.parametrize("changes", [
+    dict(connected=False), dict(phase="GameStart"), dict(phase="Lobby"), dict(in_game=True),
+    dict(is_hex=False), dict(queue_id=450), dict(queue_id=None), dict(draft_slots=None),
+])
+def test_no_labels_for_other_or_uncertain_states(changes, ranks):
+    assert not draft_rates(selection(**changes), ranks)
+    if changes == {"queue_id": None}:
+        assert draft_rates(selection(queue_id=None, is_hex=False), ranks, manual=True)
+    else:
+        assert not draft_rates(selection(**changes), ranks, manual=True)
+
+
+@pytest.mark.parametrize("value", [None, True, "52", -1, 100, float("nan")])
+def test_missing_or_invalid_rate_has_no_fabricated_number(value):
+    badges = draft_rates(selection(), {"36": {"win": value}})
+    assert [b.rate for b in badges] == ["—", "—"]
+
+
+@pytest.mark.parametrize("width,height", [(1024,576),(1266,702),(1280,720),(1600,900),
+                                          (1920,1080),(2560,1440),(3840,2160)])
+def test_roster_and_ten_bench_slots_do_not_cover_timer_or_each_other(width, height, ranks):
+    app = QApplication.instance() or QApplication([])
+    assert app
+    state = selection(("51","115","36","17","50"), ("54","164","21","4","22","1","420","157","99","23"))
+    rows = draft_rates(state, ranks)
+    assert len(rows) == 15
+    assert rows[2].mine and rows[2].bounds() == draft_rates(selection(), ranks)[0].bounds()
+    canvas = QImage(width, height, QImage.Format.Format_ARGB32_Premultiplied)
+    canvas.fill(Qt.GlobalColor.transparent)
+    with QPainter(canvas) as painter:
+        draw_rates(painter, rows, width, height)
+    for i, entry in enumerate(rows):
+        rect = entry.bounds()
+        assert all(not rect.intersects(other.bounds()) for other in rows[:i])
+        assert entry.rate == percent(ranks[entry.hero]["win"])
+        assert canvas.pixelColor(int(rect.center().x()*width/1280), int(rect.center().y()*height/720)).alpha()
+        if entry.bench:
+            assert rect.bottom() <= 71
+        else:
+            assert 43 < rect.left() and rect.right() <= 125
+    assert not canvas.pixelColor(width//2, int(height*.12)).alpha()
+
+
+def test_overlay_changes_immediately_without_chat_or_real_windows(ui, monkeypatch):
+    c = ui.c
+    overlay = c.draft_rates
+    overlay.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
+    active = Mock(return_value=999)
+    geometry = Mock(return_value=win.Rect(-1280, 30, 1280, 720))
+    monkeypatch.setattr(win, "foreground_window", active)
+    monkeypatch.setattr(win, "client_rect", geometry)
+    monkeypatch.setattr(win, "set_window_rect", Mock())
+    monkeypatch.setattr(win, "place_guide", Mock())
+    c.view.options["report_enabled"] = False
+    c.events.game.emit(selection())
+    assert overlay.isVisible() and len(overlay.badges) == 2
+    assert overlay.windowFlags() & Qt.WindowType.WindowTransparentForInput
+    assert overlay.windowFlags() & Qt.WindowType.WindowDoesNotAcceptFocus
+    assert overlay.testAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+    assert overlay.target == (999, geometry.return_value)
+    first = overlay.badges
+    c.events.game.emit(selection(("54",), ("36",), hero_id="54"))
+    assert [x.rate for x in overlay.badges] == [first[1].rate, first[0].rate]
+    geometry.return_value = win.Rect(30,20,1600,900)
+    c.tick()
+    assert overlay.target == (999, geometry.return_value)
+    active.return_value = 20
+    c.tick()
+    assert not overlay.isVisible() and not overlay.badges
+    active.return_value = 999
+    c.tick()
+    assert overlay.isVisible()
+    for attribute in ("paused", "overlays_hidden"):
+        setattr(c, attribute, True)
+        c.tick()
+        assert not overlay.isVisible()
+        setattr(c, attribute, False)
+        c.tick()
+        assert overlay.isVisible()
+    ui.clock.return_value += 2.1
+    c.tick()
+    assert not overlay.isVisible()
+    c.events.game.emit(selection())
+    assert overlay.isVisible()
+    c.events.game.emit(selection(phase="GameStart", in_game=True))
+    assert not overlay.isVisible() and not ui.pending and not ui.worker.called and c.report_key not in ui.keys
+
+
+@pytest.mark.parametrize("ui", [True], indirect=True)
+def test_offline_profile_never_creates_a_client_overlay(ui):
+    ui.c.events.game.emit(selection())
+    assert ui.c.draft_rates is None

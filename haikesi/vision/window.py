@@ -86,6 +86,14 @@ def find_game_window() -> int:
 
 
 def find_client_window() -> int:
+    # LeagueClientUx also creates many hidden RCLIENT utility windows. FindWindowW
+    # may return any of them, so prefer the real foreground client when available.
+    hwnd = foreground_window()
+    if hwnd:
+        name = ctypes.create_unicode_buffer(64)
+        ctypes.windll.user32.GetClassNameW(hwnd, name, len(name))
+        if name.value == CLIENT_CLASS and client_rect(hwnd):
+            return hwnd
     return _find(CLIENT_CLASS, None)
 
 
@@ -122,6 +130,13 @@ def set_window_rect(hwnd: int, r: Rect) -> None:
     if IS_WINDOWS and hwnd:
         # 0x0004 SWP_NOZORDER | 0x0010 SWP_NOACTIVATE | 0x0200 SWP_NOOWNERZORDER
         ctypes.windll.user32.SetWindowPos(wintypes.HWND(hwnd), None, r.left, r.top, r.width, r.height, 0x0214)
+
+
+def place_guide(hwnd: int, r: Rect) -> None:
+    """Bring our freshly opened guide above the game without activating it."""
+    if IS_WINDOWS and hwnd:
+        # HWND_TOPMOST, SWP_NOACTIVATE | SWP_NOOWNERZORDER
+        ctypes.windll.user32.SetWindowPos(hwnd, wintypes.HWND(-1), r.left, r.top, r.width, r.height, 0x0210)
 
 
 def dpi_info(hwnd: int = 0) -> str:
@@ -437,6 +452,11 @@ def left_button_clicked() -> bool:
     if not IS_WINDOWS:
         return False
     return bool(ctypes.windll.user32.GetAsyncKeyState(0x01) & 0x0001)
+
+
+def left_button_down() -> bool:
+    """Only the current button state. An earlier click in another window is irrelevant."""
+    return IS_WINDOWS and bool(ctypes.windll.user32.GetAsyncKeyState(0x01) & 0x8000)
 
 
 def cursor_pos() -> tuple[int, int]:

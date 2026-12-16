@@ -105,6 +105,42 @@ def _outcome(events):
     return ""
 
 
+def _team_context(result, players, local, heroes, store):
+    """Keep the order of recognized champions and their visible item slots paired."""
+    team = local["team"]
+    opposite = "CHAOS" if team == "ORDER" else "ORDER"
+    sides = {team: ("allies", "ally_items"), opposite: ("enemies", "enemy_items")}
+    groups = {"ally_items": [], "enemy_items": []}
+    # An empty list means a verified solo team. A failed snapshot has no such key.
+    if any(row.get("team") not in (team, opposite, "NEUTRAL") for row in players):
+        result["unresolved_team"] = True
+    known = None
+    for row in players:
+        side = row.get("team")
+        if row is local or side not in (team, opposite):
+            continue
+        hid = _champion(row, heroes)
+        if not hid:
+            if side == team:
+                result["unresolved_team"] = True
+            continue
+        roster, inventory = sides[side]
+        result.setdefault(roster, []).append(hid)
+        slots = row.get("items")
+        items = []
+        if isinstance(slots, list) and 0 < len(slots) <= 16:
+            if known is None:
+                known = store.items().keys()
+            items = [iid for slot in slots if isinstance(slot, dict)
+                     and (iid := _id(slot.get("itemID"))) in known]
+        groups[inventory].append(items)
+    if not result.get("unresolved_team"):
+        result.setdefault("allies", [])
+    for key, inventories in groups.items():
+        if any(inventories):
+            result[key] = inventories
+
+
 def parse_live(data, hero_id, store):
     if not isinstance(data, dict):
         return _empty()
@@ -119,10 +155,27 @@ def parse_live(data, hero_id, store):
     team = local.get("team")
     if team not in ("ORDER", "CHAOS"):
         return _empty()
-    opposite = "CHAOS" if team == "ORDER" else "ORDER"
-    enemies = [hid for row in players if row.get("team") == opposite and (hid := _champion(row, heroes))]
     result = _empty()
-    result.update(enemies=enemies, result=_outcome(data.get("events")), augments=_chosen(active, local, store))
+    result.update(result=_outcome(data.get("events")), augments=_chosen(active, local, store))
+    if any(key in player for player in (active, local) for key in ("selectedAugments", "selectedAugmentIds")):
+        # Even an empty or inconsistent explicit list takes precedence over a UI inference.
+        result["selection_field"] = True
+    _team_context(result, players, local, heroes, store)
+    for level in (active.get("level"), local.get("level")):
+        # Special openers can raise the cap, including a bonus at level 21.
+        if type(level) is int and 1 <= level <= 21:
+            result["level"] = level
+            break
+    scores = local.get("scores")
+    deaths = scores.get("deaths") if isinstance(scores, dict) else None
+    if type(deaths) is int and 0 <= deaths <= 1000:
+        result["deaths"] = deaths
+    if type(local.get("isDead")) is bool:
+        result["is_dead"] = local["isDead"]
+    game = data.get("gameData")
+    seconds = game.get("gameTime") if isinstance(game, dict) else None
+    if (type(seconds) is int or type(seconds) is float and math.isfinite(seconds)) and seconds >= 0:
+        result["game_time"] = int(seconds)
     inventory = local.get("items")
     if not isinstance(inventory, list) or len(inventory) > 16:
         return result

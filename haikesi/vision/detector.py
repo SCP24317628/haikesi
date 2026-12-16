@@ -261,6 +261,8 @@ class AugmentDetector:
         self._group_counts: list[int] = [0] * 3
         self._group_since = 0.0
         self._observation = 0
+        self._verify_group = None
+        self._verify_at = None
         self._color_logged: set[tuple] = set()  # 记过日志的颜色冲突 (aid, 看到的颜色, 处置方式)，每种只记一次
         self._trial_from: Calibration | None = None  # 正在按另一种张数试读：试读前的定位，没认出卡时换回
         self._trial_at = 0.0
@@ -294,6 +296,7 @@ class AugmentDetector:
         """换成另一种卡片数：上一组卡的跟踪状态不能按列对到新布局上。"""
         n = self._n()
         self._last_fp = self._last_result = self._last_window = None
+        self._verify_group = self._verify_at = None
         self._cells, self._pending = [None] * n, [None] * n
         self._stable = None
         self._low_match_reads = 0
@@ -508,6 +511,7 @@ class AugmentDetector:
             self._end_trial(revert=True, why="这局结束了")
             self._last_fp = self._last_result = self._last_window = None
             self._idle_read_at = float("-inf")
+            self._verify_group = self._verify_at = None
             self._cells = [None] * self._n()
             self._stable = None
             self._pending = [None] * self._n()
@@ -756,6 +760,10 @@ class AugmentDetector:
         else:
             if count != self._n() and feature("count_switch"):
                 self._follow_count(count, W, H)
+            filled = self._recover_column(frame, slots, texts, boxes)
+            if filled:
+                i, slots, texts, boxes = filled
+                scores[i], complete = 100., True
             # 整块扫描已找到卡片，旧条带的空缓存不能遮掉这次恢复。
             self._last_fp = self._last_result = self._last_window = None
             self._cells = [None] * self._n()
@@ -769,6 +777,46 @@ class AugmentDetector:
         log.debug("海克斯OCR source=full observation=%d raw=%r matches=%r scores=%r",
                   offer.observation, texts, slots, scores)
         return offer
+
+    def _recover_column(self, frame, slots, texts, boxes):
+        """Recover one omitted title after a layout change without guessing by position."""
+        h, w = frame.shape[:2]
+        if slots.count(None) != 1 or not self.calibrated_for(w, h) or len(slots) != self._n():
+            return None
+        i = slots.index(None)
+        if boxes[i] is not None or len(set(slots)) != len(slots):
+            return None
+        # Require every other detected title to align with an existing anchor.
+        layout = self.calibration.pixel_boxes(w, h)
+        for j, (box, (left, top, right, bottom)) in enumerate(zip(boxes, layout)):
+            if j != i and (not box or not left <= (box[0]+box[2])/2 < right
+                           or not top <= (box[1]+box[3])/2 < bottom):
+                return None
+        left, top, right, bottom = layout[i]
+        crop = frame[top:bottom, left:right]
+        if not crop.size:
+            return None
+        text, confidence = self.ocr.recognize(_resize(crop, REC_HEIGHT / crop.shape[0]))
+        self.cost["strip_ocr"] += 1
+        aid = self.matcher.exact(text)
+        if not aid or aid in slots or not math.isfinite(confidence) or confidence < .80:
+            return None
+        if confidence < .90:
+            # Short words can be swamped by the margins. Only accept a second
+            # exact read at high confidence in a more tightly padded crop.
+            pad = crop.shape[0] // 10
+            if not pad:
+                return None
+            inner = crop[pad:-pad]
+            second, score = self.ocr.recognize(_resize(inner, REC_HEIGHT / inner.shape[0]))
+            self.cost["strip_ocr"] += 1
+            if not math.isfinite(score) or score < .90 or self.matcher.exact(second) != aid:
+                return None
+        proposed, titles = list(slots), list(texts)
+        proposed[i], titles[i] = aid, text
+        if self.matcher.resolve_row(proposed, titles) != proposed:
+            return None
+        return i, proposed, titles, layout
 
     def _narrow_rows(self, W: int, H: int, y0: int, y1: int) -> tuple[int, int]:
         """整块扫描收窄后的上下边（像素），不超出原来的 y0–y1。本机校准过的标题上下各留 NARROW_MARGIN。"""
@@ -1051,7 +1099,10 @@ class AugmentDetector:
         fp = fingerprint(strip)
         active = self._last_result is not None
         confirming = self.confirming_disappearance
-        due = any(c is None for c in self._cells) or (active and any(
+        # Read the full row once more on a fresh frame. A still three-card
+        # offer can be selected well before the next five-second cache expiry.
+        verify = active and self._verify_at is not None and now >= self._verify_at
+        due = verify or any(c is None for c in self._cells) or (active and any(
             now-c["at"] >= (self.recheck_seconds if c["aid"] else MISSING_RECHECK_S)
             for c in self._cells))
         if not active and now - self._idle_read_at >= self.IDLE_RECHECK_S:
@@ -1069,15 +1120,24 @@ class AugmentDetector:
         self._last_window = win
         t0, c0 = time.perf_counter(), time.thread_time()
         try:
-            result = self._read_strip(strip, win)
+            result = self._read_strip(strip, win, verify=verify)
             self._idle_read_at = time.monotonic()
+            if result is None:
+                self._verify_group = self._verify_at = None
+            elif not result.group_changed and not any(result.pending_columns) and all(result.slots):
+                group = tuple(result.slots)
+                if group != self._verify_group:
+                    self._verify_group = group
+                    self._verify_at = self._idle_read_at + .35
+                elif verify:
+                    self._verify_at = None
             return result
         finally:
             self.cost["strip"] += 1
             self.cost["strip_s"] += time.perf_counter() - t0
             self.cost["strip_cpu"] += time.thread_time() - c0
 
-    def _read_strip(self, strip: np.ndarray, win: Rect) -> Offer | None:
+    def _read_strip(self, strip: np.ndarray, win: Rect, *, verify=False) -> Offer | None:
         # Snapshot every layout-sized piece of state together.  OCR runs outside the
         # lock, so a concurrent 3/4-card layout change must not leave this pass using
         # a four-column crop list with a three-column pending list (or vice versa).
@@ -1141,7 +1201,7 @@ class AugmentDetector:
                 cells[i] = {"fp": fp, "at": now, "text": "", "conf": 0.0, "aid": None, "score": 0.0, "skipped": True}
                 columns[i] = (False, None, "", 0.0)
                 continue
-            read = (old is None or old.get("skipped", False) or changed[i] or pending[i] is not None or group_target is not None or i == maintenance
+            read = (verify or old is None or old.get("skipped", False) or changed[i] or pending[i] is not None or group_target is not None or i == maintenance
                     or (last_result is not None and not old["aid"] and now-old["at"] >= MISSING_RECHECK_S)
                     or (last_result is None and now-old["at"] >= self.IDLE_RECHECK_S)
                     # 低命中批次里读到的新名字还没走确认，恢复时必须重读；

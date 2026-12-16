@@ -15,6 +15,7 @@ import numpy as np
 
 from .vision.detector import AugmentDetector, Offer, fingerprint, fp_changed
 from .vision.icon_matcher import IconMatcher, card_row, icon_crop, icon_fingerprint
+from .pentakill import SKILL_KEYS
 from .vision.skill_titles import OfferMatcher
 from .vision.ocr import OCR
 from .vision.window import Rect
@@ -182,6 +183,7 @@ class RecognitionEngine:
         # Never put art into the title cache. Missing titles continue their
         # normal OCR retries, including while an icon or timeout is displayed.
         if (offer is None or offer.group_changed or len(offer.slots) not in (3, 4)
+                or any(aid in SKILL_KEYS for aid in offer.slots)
                 or offer.slots.count(None) != 1 or len(set(offer.slots)) != len(offer.slots)
                 or any(pending and aid for pending, aid in zip(offer.pending_columns, offer.slots))):
             self._clear_partial()

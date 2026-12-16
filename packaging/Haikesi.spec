@@ -13,13 +13,14 @@ if single:
     for notice in (ROOT / "docs" / "licenses").rglob("*"):
         if notice.is_file() and notice.name != "METADATA.txt":
             datas.append((str(notice), str(notice.parent.relative_to(ROOT / "docs"))))
-release = runpy.run_path(str(ROOT / "haikesi" / "__init__.py"))["__version__"]
-numbers = tuple(map(int, release.split("-")[0].split("."))) + (0,)
+versions = runpy.run_path(str(ROOT / "haikesi" / "__init__.py"))
+release = versions["__version__"]
+numbers = versions["windows_version"](release)
 metadata = {"FileDescription": "海克斯助手 · 纯净版", "FileVersion": release,
             "InternalName": "Haikesi", "OriginalFilename": "Haikesi.exe",
             "ProductName": "海克斯助手 · 纯净版", "ProductVersion": release}
 version_resource = vi.VSVersionInfo(
-    ffi=vi.FixedFileInfo(filevers=numbers, prodvers=numbers, mask=0x3f, flags=0,
+    ffi=vi.FixedFileInfo(filevers=numbers, prodvers=numbers, mask=0x3f, flags=2 if "-rc." in release else 0,
                          OS=0x40004, fileType=1, subtype=0, date=(0, 0)),
     kids=[vi.StringFileInfo([vi.StringTable("080404B0", [vi.StringStruct(k, v) for k, v in metadata.items()])]),
           vi.VarFileInfo([vi.VarStruct("Translation", [2052, 1200])])])

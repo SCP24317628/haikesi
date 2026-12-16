@@ -14,38 +14,68 @@ from pathlib import Path
 
 from PySide6.QtCore import Qt, QTimer, QUrl
 from PySide6.QtGui import QDesktopServices
-from PySide6.QtWidgets import (QDialog, QHBoxLayout, QLabel, QProgressBar,
-                               QPushButton, QTabWidget, QTextBrowser, QVBoxLayout)
+from PySide6.QtWidgets import (QDialog, QFrame, QGridLayout, QHBoxLayout, QLabel, QProgressBar,
+                               QPushButton, QStackedWidget, QTabWidget, QTextBrowser,
+                               QVBoxLayout, QWidget)
 
 from . import __version__, updater
 from .capture_status import INTEGRITY_NAMES
 from .game import _game_root
 from .runtime import resources
+from .theme import HexBackdrop, dark_caption, sigil
 from .updater import append_log, read_update_log
 
 CAPTURE = {
-    "WAITING": "等待游戏窗口",
-    "READY": "已验证游戏窗口，等待画面",
-    "READY_WITH_DIAGNOSTIC": "已验证游戏窗口，请留意权限提示",
-    "FRAME_READY": "最近一次窗口采集成功",
-    "TARGET_HIDDEN": "恢复游戏窗口后再试",
-    "TARGET_BACKGROUND": "切回前台游戏窗口后继续识别",
-    "TARGET_CLOSED": "等待游戏窗口",
-    "TARGET_ACCESS_DENIED": "Windows 拒绝读取窗口身份，请检查游戏和助手是否在同一桌面运行",
-    "TARGET_CAPTURE_EXCLUDED": "游戏窗口限制采集，助手已暂停识别",
+    "WAITING": "等待游戏开始，进入对局后再看提示",
+    "READY": "已找到游戏窗口，正在等待画面",
+    "READY_WITH_DIAGNOSTIC": "已找到游戏窗口，正在等待画面",
+    "FRAME_READY": "上次已成功读取画面",
+    "TARGET_HIDDEN": "请恢复游戏窗口，保持画面可见",
+    "TARGET_BACKGROUND": "切回游戏即可继续识别",
+    "TARGET_CLOSED": "游戏已关闭，等待下一局",
+    "TARGET_ACCESS_DENIED": "无法读取游戏窗口，请在同一桌面打开游戏和助手",
+    "TARGET_CAPTURE_EXCLUDED": "游戏限制了画面读取，仍可在「英雄攻略」查看推荐",
     "TARGET_OUTSIDE_MONITORS": "请把游戏窗口完整移回显示器内",
-    "CAPTURE_ACCESS_DENIED": "Windows 拒绝窗口采集，请检查游戏和助手是否以相同权限运行",
-    "CAPTURE_DPI_UNAWARE": "请通过正式入口重新启动助手",
-    "CAPTURE_TIMEOUT": "窗口采集超时，请恢复游戏前台后重试",
-    "CAPTURE_BACKEND_FAILED": "窗口采集服务不可用，请尝试重启助手",
-    "CAPTURE_EMPTY_FRAME": "未收到有效画面，请检查窗口是否可见",
+    "CAPTURE_ACCESS_DENIED": "无法读取画面，请用同一账户正常打开游戏和助手",
+    "CAPTURE_DPI_UNAWARE": "请退出助手，再从快捷方式或程序图标打开",
+    "CAPTURE_TIMEOUT": "未能及时读到画面，请切回游戏后再试",
+    "CAPTURE_BACKEND_FAILED": "暂时无法读取画面，请重启助手后再试",
+    "CAPTURE_EMPTY_FRAME": "未读到画面，请保持游戏窗口可见",
     "CAPTURE_WAITING_FRAMES": "正在等待游戏画面",
-    "OCR_UNAVAILABLE": "中文识别不可用，请检查随包模型",
+    "OCR_UNAVAILABLE": "暂时无法识别中文，请重新安装助手",
     "UNKNOWN": "窗口状态尚未确认，请查看主窗口提示",
 }
 _MODELS = ("ch_ppocr_mobile_v2.0_cls_mobile.onnx", "PP-OCRv6_det_small.onnx",
            "PP-OCRv6_rec_small.onnx")
-_PAUSED = "对局或数据任务进行中，程序更新已暂停。结束后请手动重试。"
+_PAUSED = "更新已暂停。请等对局或数据更新结束后再试。"
+_REOPEN = "要安装新版，请先退出助手，再直接双击打开。"
+
+
+def _failure(task, error):
+    """Keep operational details, local paths and unexpected exception text off screen."""
+    if task == "environment":
+        return "未能完成检测，请重新打开助手后再试。"
+    if task == "feedback":
+        return "未能保存问题报告，请检查磁盘空间和文件夹的写入权限。"
+    if isinstance(error, updater.UpdateError):
+        text = str(error)
+        if text == updater.LOW_HINT:
+            return "当前无法安装新版。请用普通账户在本机重新安装助手。"
+        if "普通用户权限" in text or "Windows 权限级别" in text:
+            return _REOPEN
+        if "空间不足" in text:
+            return "磁盘空间不足，请清理空间后再下载。"
+        if "目录" in text and "网络" not in text:
+            return "无法使用更新文件夹，请用普通账户在本机重新安装助手。"
+        if "网络" in text or "超时" in text or "无法从 GitHub" in text:
+            return "连接更新服务失败，请检查网络后重试。"
+        if "限制访问" in text:
+            return "更新服务繁忙，请稍后重试。"
+    if task == "check":
+        return "暂时无法确认最新版本，请稍后再试。"
+    if task == "download":
+        return "安装包未通过验证，请稍后重新下载。"
+    return "未能打开安装向导，请重新检查更新。"
 
 
 def _writable(path: Path) -> bool:
@@ -127,39 +157,31 @@ def environment_report(directory: Path, settings=None, capture_status=None, stor
 
 
 def describe(report):
-    def result(flag, good, bad):
-        return "未检测" if flag is None else good if flag else bad
-
-    build = report["windows_build"]
-    lines = [
-        f"海克斯助手  v{report['app_version']}   ·   {report['install_kind']}",
-        f"Windows 内部版本  {build or '未知'}    ·    {report['architecture_bits']} 位",
-        f"助手权限    {report['process_integrity']}",
-    ]
-    if not build or build < 19041 or report["architecture_bits"] != 64:
-        lines.append("请使用 Windows 10 2004 或更高版本的 64 位系统。")
-    if not report["update_integrity_ok"]:
-        lines.append("程序安装已暂停。请在本机以普通用户权限运行，无需管理员权限。")
-    if report["install_label_ok"] is False:
-        lines.append("安装目录权限异常，建议退出后在本机用户目录重新安装。")
-    path = "自动查找，未指定目录"
+    """Present only the checks that can guide a player. Raw facts stay in the local export."""
+    path = "自动查找。如需指定位置，在「设置」中选择游戏的 Game 文件夹"
     if report["game_path_configured"]:
-        path = result(report["game_path_valid"], "已找到游戏程序", "未找到，请在设置中选择本机游戏目录")
-    lines += [
-        "", "游戏目录    " + path,
-        "中文识别模型    " + result(report["models_present"], "文件齐全", "文件缺失，请重新安装"),
-        "本地数据    " + result(report["local_data_available"], "可读取", "不可用，请检查随包数据"),
-        "设置与缓存    " + result(report["state_directory_writable"], "可写", "无法写入，请检查用户目录权限"),
-        "临时目录    " + result(report["temp_directory_writable"], "可写", "无法写入，请检查临时目录权限"),
-    ]
-    if report["temp_free_gib"] is not None:
-        lines.append(f"临时盘可用空间    约 {report['temp_free_gib']} GB")
+        path = "已找到游戏" if report["game_path_valid"] else "未找到游戏，请在「设置」中重新选择 Game 文件夹"
     capture = report["capture"]
-    lines += ["", "最近采集状态    " + (CAPTURE[capture["code"]] if capture else "暂无记录")]
-    if capture and capture["target_integrity"] != "未知":
-        lines.append("游戏权限    " + capture["target_integrity"])
-    lines += ["", "检测仅查看本地环境和最近的窗口状态，不主动截屏。"]
-    return "\n".join(lines)
+    checks = [
+        ("游戏画面", CAPTURE[capture["code"]] if capture else "暂无识别记录，进入对局后请保持游戏窗口可见"),
+        ("游戏目录", path),
+        ("中文识别", "识别文件齐全" if report["models_present"] else "缺少识别文件，请重新安装助手"),
+    ]
+    available = report["local_data_available"]
+    if available is not None:
+        checks.append(("推荐数据", "英雄、强化和装备资料可用" if available else "资料不完整，请回到主窗口点「更新数据」"))
+    writable = report["state_directory_writable"]
+    checks.append(("本机保存", "可以保存设置和战绩" if writable else "无法保存设置和战绩，请检查可用空间或重新安装助手"))
+    if report["install_label_ok"] is False:
+        checks.append(("程序更新", "暂时无法安装新版，请用普通账户在本机重新安装助手。"))
+    elif not report["update_integrity_ok"]:
+        checks.append(("程序更新", _REOPEN))
+    # The row labels and messages are exclusively local strings, never raw report fields.
+    return "".join(
+        f'<p style="margin:8px 4px 12px"><b style="color:#efd196;font-size:14px">{title}</b>'
+        f'&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;<span style="font-size:14px">{message}</span></p>'
+        for title, message in checks
+    )
 
 
 def export_feedback(directory: Path, *, capture_status=None, settings=None, store=None) -> Path:
@@ -183,6 +205,72 @@ def export_feedback(directory: Path, *, capture_status=None, settings=None, stor
     return path
 
 
+_HELP_STYLE = """
+QFrame#guideCard {
+    background: qlineargradient(x1:0,y1:0,x2:0,y2:1, stop:0 #103046, stop:1 #0c2233);
+    border: 1px solid #244657; border-radius: 8px;
+}
+QLabel#guideTitle { color:#efd196; font-size:18px; font-weight:700; }
+QLabel#guideText { color:#d3e4eb; font-size:14px; }
+QLabel#guideKey {
+    color:#5fe4ef; background:#0c2c3e; border:1px solid #296073;
+    border-bottom-width:3px; border-radius:5px; padding:4px 10px; font-weight:600;
+}
+QLabel#guideMessage { color:#5fe4ef; font-size:14px; }
+QTabWidget#guideTabs::pane { background:transparent; border:none; border-top:1px solid #244657; }
+QTabWidget#guideTabs QTabBar::tab { padding:9px 20px; font-size:14px; }
+QWidget#guidePage, QTabWidget#guideTabs QStackedWidget { background:transparent; }
+"""
+
+
+def _label(text, name, *, wrap=False):
+    label = QLabel(text)
+    label.setTextFormat(Qt.TextFormat.PlainText)
+    label.setWordWrap(wrap)
+    label.setObjectName(name)
+    return label
+
+
+def _icon(kind, size):
+    icon = QLabel()
+    icon.setPixmap(sigil(kind, size))
+    icon.setFixedSize(size, size)
+    icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
+    return icon
+
+
+def _card(kind, title, body, *, hero=False):
+    frame = QFrame()
+    frame.setObjectName("guideCard")
+    layout = QVBoxLayout(frame) if hero else QHBoxLayout(frame)
+    layout.setContentsMargins(16, 12, 16, 12)
+    layout.setSpacing(10)
+    heading = _label(title, "guideTitle")
+    copy = _label(body, "guideText", wrap=True)
+    text = QVBoxLayout()
+    text.setSpacing(8)
+    text.addWidget(heading)
+    text.addWidget(copy)
+    if hero:
+        heading.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        copy.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        layout.addStretch()
+    layout.addWidget(_icon(kind, 68 if hero else 50), 0, Qt.AlignmentFlag.AlignCenter)
+    layout.addLayout(text, 0 if hero else 1)
+    if hero:
+        layout.addStretch()
+    else:
+        layout.setAlignment(text, Qt.AlignmentFlag.AlignVCenter)
+    return frame
+
+
+def _button(text, action):
+    button = QPushButton(text)
+    button.setAutoDefault(False)
+    button.clicked.connect(action)
+    return button
+
+
 class MaintenanceDialog(QDialog):
     """The UI owns decisions and timers. Workers never touch Qt widgets."""
 
@@ -198,61 +286,171 @@ class MaintenanceDialog(QDialog):
         self._timer.setInterval(80)
         self._timer.timeout.connect(self._poll)
         self.finished.connect(self._closed)
-        self.setWindowTitle("维护与更新 · 海克斯助手")
-        self.resize(690, 550)
-        layout = QVBoxLayout(self)
-        self.status = QLabel()
-        self.status.setTextFormat(Qt.TextFormat.PlainText)
-        self.status.setWordWrap(True)
-        layout.addWidget(self.status)
-        self.tabs = QTabWidget()
-        self.output, self.notes, self.log = QTextBrowser(), QTextBrowser(), QTextBrowser()
-        for widget, text in ((self.output, "环境检测"), (self.notes, "版本说明"), (self.log, "本地更新记录")):
-            widget.setOpenLinks(False)
-            self.tabs.addTab(widget, text)
-        layout.addWidget(self.tabs)
-        self.notes.setPlainText(
-            f"当前版本  v{__version__}\n\n2.0.0 新功能\n"
-            "· 选人预览、阵容补位、强化联动与重随提示\n"
-            "· 游戏内商店购买建议、材料进度和阵容提示\n"
-            "· 五杀摇滚技能建议、强化图鉴与本机复盘\n"
-            "· 候选框定制、标题与图标联合识别、托盘和环境检测\n\n"
-            "仅手动检查和升级时访问 GitHub 官方仓库。\n"
-            f"{updater.HOME}\n\n确认后下载安装包，核对 SHA-256、文件版本和产品版本。"
-            "校验通过后由你确认是否退出并打开安装向导。便携版将另行安装，保留原目录。")
-        self._show_log()
-        self.progress = QProgressBar()
-        self.progress.hide()
-        layout.addWidget(self.progress)
-        privacy = QLabel("反馈包只含环境摘要，不含截图、日志、账号或路径，仅保存在本机。")
-        privacy.setObjectName("muted")
-        privacy.setWordWrap(True)
-        layout.addWidget(privacy)
-        row = QHBoxLayout()
-        layout.addLayout(row)
-        self.environment = QPushButton("刷新检测")
-        self.feedback = QPushButton("导出脱敏反馈包")
-        self.folder = QPushButton("打开目录")
-        self.folder.hide()
-        self.action = QPushButton("检查程序更新")
+        self.setWindowTitle("帮助与更新")
+        dark_caption(self)
+        self.setMinimumWidth(740)
+        self.resize(860, 525)
+        self.setStyleSheet(_HELP_STYLE)
+        root = QVBoxLayout(self)
+        root.setContentsMargins(0, 0, 0, 0)
+        backdrop = HexBackdrop()
+        root.addWidget(backdrop)
+        layout = QVBoxLayout(backdrop)
+        layout.setContentsMargins(24, 18, 24, 22)
+        layout.setSpacing(12)
+
+        header = QHBoxLayout()
+        header.setSpacing(12)
+        header.addWidget(_icon("help", 54))
+        heading = QVBoxLayout()
+        heading.setSpacing(2)
+        heading.addWidget(_label("帮助与更新", "title"))
+        version = f"海克斯助手   v{__version__}" + ("   ·   离线模式" if offline else "")
+        heading.addWidget(_label(version, "muted"))
+        header.addLayout(heading)
+        header.addStretch()
+        self.details = _button("版本详情", self._release_details)
+        self.cancel = _button("取消", self._stop)
+        self.action = _button("检查新版", self.check_update)
         self.action.setObjectName("primary")
-        self.cancel = QPushButton("取消")
-        self.cancel.hide()
-        for button, callback in ((self.environment, self.refresh_environment),
-                                 (self.feedback, self.save_feedback), (self.folder, self._open_folder),
-                                 (self.cancel, self._stop), (self.action, self.check_update)):
-            button.setAutoDefault(False)
-            row.addWidget(button)
-            button.clicked.connect(callback)
-        self.refresh_environment()
+        self.action.setToolTip("离线模式下无法更新程序" if offline else "在对局外检查新版本，下载和安装前都会请你确认。")
+        for button in self.details, self.cancel, self.action:
+            header.addWidget(button)
+        layout.addLayout(header)
+        self.status = _label("", "guideMessage", wrap=True)
+        self.status.hide()
+        layout.addWidget(self.status)
+        self.progress = QProgressBar()
+        self.progress.setFixedHeight(5)
+        self.progress.setTextVisible(False)
+        layout.addWidget(self.progress)
+        self.tabs = QTabWidget()
+        self.tabs.setObjectName("guideTabs")
+        layout.addWidget(self.tabs, 1)
+        self._guide()
+        self._questions()
+        self._highlights()
+        self._support()
+        self._busy(False)
+
+    def _page(self, name):
+        page = QWidget()
+        page.setObjectName("guidePage")
+        self.tabs.addTab(page, name)
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(0, 16, 0, 0)
+        layout.setSpacing(12)
+        return layout
+
+    def _guide(self):
+        page = self._page("快速上手")
+        steps = QHBoxLayout()
+        steps.setSpacing(12)
+        for item in (
+            ("hero", "选英雄", "英雄胜率仅自己可见\n左侧己方，顶部可用英雄"),
+            ("card", "挑强化", "看评级、排名和持有胜率\n五杀摇滚看技能候选卡"),
+            ("shop", "买装备", "按 P 在商店上方看出装\n拿到命运后左侧看首件"),
+        ):
+            steps.addWidget(_card(*item, hero=True), 1)
+        page.addLayout(steps, 1)
+        page.addWidget(_label("选人和局内操作", "guideTitle"))
+        keys = QGridLayout()
+        keys.setHorizontalSpacing(14)
+        keys.setVerticalSpacing(9)
+        for index, (key, purpose) in enumerate((
+            ("F6", "选人和局内发队聊简报，全队可见"),
+            ("Tab", "按住看记分板，右侧显示本局速览，松开即收起"),
+            ("P", "打开游戏商店，查看常规出装和命运首件"),
+        )):
+            badge = _label(key, "guideKey")
+            badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            keys.addWidget(badge, index, 0)
+            keys.addWidget(_label(purpose, "guideText", wrap=True), index, 1)
+        keys.setColumnStretch(1, 1)
+        page.addLayout(keys)
+
+    def _questions(self):
+        grid = QGridLayout()
+        grid.setSpacing(12)
+        for index, item in enumerate((
+            ("card", "看不到强化提示？", "已暂停就点「继续识别」。\n回到游戏主画面再试。\n全屏时可试试无边框窗口。"),
+            ("shop", "没看到命运首件？", "选中后按 P 看商店左侧。\n只看到候选时不会显示。\n佛耶戈本期暂无样本。"),
+            ("hero", "没认出本局英雄？", "断连时先在主窗口顶部选英雄。\n点底部「没认出英雄？」后勾选\n「手动确认海克斯大乱斗」。"),
+            ("book", "已选强化没记上？", "在主窗口「本局强化」搜卡名，\n点「记为已选」。回到游戏后\n按住 Tab 看强化联动。"),
+        )):
+            grid.addWidget(_card(*item), index // 2, index % 2)
+        grid.setColumnStretch(0, 1)
+        grid.setColumnStretch(1, 1)
+        self._page("常见问题").addLayout(grid)
+
+    def _highlights(self):
+        page = self._page("版本亮点")
+        page.addWidget(_label("F6 选人和局内都只发一条简报到己方队聊，详情见「选人搭配」。\n"
+                              "只有选人时按过 F6 且确认没发出，开局才自动补发一次。提前 3 秒提示，按 Esc 可取消。\n"
+                              "局内先关闭聊天框，保持游戏在前台。发送期间请勿打字或复制。",
+                              "guideText", wrap=True))
+        for item in (
+            ("battle", "本局速览", "按住 Tab 看英雄优选、下轮品质概率和强化联动。右侧空间不足时会缩小或暂时隐藏。"),
+            ("book", "五杀摇滚", "技能候选卡直接显示本英雄的持有胜率。开局和 18 级合并统计，无法据此推算出牌概率。"),
+            ("hero", "命运之武器", "确认拿到后，首件提示会短暂显示 8 秒。按 P 打开商店，上方保留常规出装，左侧同时列出有记录的首件选项。"),
+        ):
+            page.addWidget(_card(*item), 1)
+
+    def _support(self):
+        page = self._page("问题排查")
+        row = QHBoxLayout()
+        self.environment = _button("开始检测", self.refresh_environment)
+        self.history = _button("查看更新记录", self._show_log)
+        self.feedback = _button("保存问题报告", self.save_feedback)
+        self.folder = _button("打开文件夹", self._open_folder)
+        self.folder.hide()
+        row.addWidget(self.environment)
+        row.addWidget(self.history)
+        row.addStretch()
+        row.addWidget(self.feedback)
+        row.addWidget(self.folder)
+        page.addLayout(row)
+        self.reports = QStackedWidget()
+        self.reports.addWidget(_card("gear", "还没解决？试试本机检测",
+                                     "检查游戏位置、推荐数据和上次识别情况。\n检测不会截屏，也不会联网。", hero=True))
+        self.output, self.log = QTextBrowser(), QTextBrowser()
+        for widget in self.output, self.log:
+            widget.setOpenLinks(False)
+            self.reports.addWidget(widget)
+        page.addWidget(self.reports, 1)
+        page.addWidget(_label("报告只保存在这台电脑上，不含截图、日志、账号或文件路径。", "muted", wrap=True))
+
+    def _release_details(self):
+        if not self._release:
+            return
+        release = self._release
+        dialog = QDialog(self)
+        dialog.setWindowTitle(f"版本详情 · v{release.number}")
+        dark_caption(dialog)
+        dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        dialog.resize(660, 420)
+        layout = QVBoxLayout(dialog)
+        notes = QTextBrowser()
+        notes.setOpenLinks(False)
+        notes.setPlainText(f"v{release.number}   ·   {release.size / 1024**2:.1f} MB\n"
+                           f"\n{release.notes or '本次发布未附说明。'}")
+        layout.addWidget(notes)
+        layout.addWidget(_button("返回", dialog.reject))
+        dialog.open()
 
     def _show_log(self):
         lines = read_update_log(self.directory)
         self.log.setPlainText("\n".join(reversed(lines)) or "暂无程序更新记录。")
+        self.reports.setCurrentWidget(self.log)
 
     def _record(self, event):
         append_log(self.directory, event, self._release.number if self._release else __version__)
-        self._show_log()
+        if self.reports.currentWidget() is self.log:
+            self._show_log()
+
+    def _message(self, text):
+        self.status.setText(text)
+        self.status.setVisible(bool(text))
 
     def _closed(self):
         self._reset("")
@@ -265,6 +463,8 @@ class MaintenanceDialog(QDialog):
     def _busy(self, state):
         self.feedback.setEnabled(not state and not self._release)
         self.environment.setEnabled(not state and not self._release)
+        self.history.setEnabled(self._task != "environment")
+        self.details.setVisible(self._release is not None and not state)
         self.action.setEnabled(not self.offline and not state)
         self.cancel.setVisible(self._task in ("check", "download") or self._release is not None)
         self.progress.setVisible(state)
@@ -280,10 +480,8 @@ class MaintenanceDialog(QDialog):
         def run():
             try:
                 value = work(token)
-            except updater.UpdateError as exc:
-                events.put((token, "error", str(exc)))
-            except Exception:
-                events.put((token, "error", "操作未完成，请检查网络、磁盘空间和目录权限。"))
+            except Exception as exc:
+                events.put((token, "error", _failure(task, exc)))
             else:
                 events.put((token, "done", value))
         threading.Thread(target=run, daemon=True, name="maintenance-" + task).start()
@@ -296,12 +494,12 @@ class MaintenanceDialog(QDialog):
         if self._installer:
             updater.discard_download(self._installer)
         self._task = self._release = self._installer = None
-        self.action.setText("检查程序更新")
-        self.status.setText(text)
+        self.action.setText("检查新版")
+        self._message(text)
         self._busy(False)
 
     def _stop(self):
-        self._reset("程序更新已取消，未执行安装。", "cancel")
+        self._reset("已取消更新。", "cancel")
 
     def _poll(self):
         if (self._task in ("check", "download") or self._release) and self._blocked():
@@ -320,38 +518,34 @@ class MaintenanceDialog(QDialog):
                 self._reset(value, "failed" if task in ("check", "download") else None)
                 return
             if task == "environment":
-                self.output.setPlainText(describe(value))
-                self._reset("离线模式已停用程序更新。" if self.offline else "环境检测完成。程序更新需手动检查。")
+                self.output.setHtml(describe(value))
+                self.reports.setCurrentWidget(self.output)
+                self.environment.setText("重新检测")
+                self._reset("本机检测完成。")
             elif task == "feedback":
                 self.folder.show()
-                self._reset(f"已保存到 {value}，未上传。")
+                self._reset("问题报告已保存到本机。点「打开文件夹」查看。")
             elif task == "check":
                 self._release = value
-                self.notes.setPlainText(
-                    f"当前版本  v{__version__}    ·    GitHub 正式版  v{value.number}\n"
-                    f"安装包  {value.size / 1024**2:.1f} MB\nSHA-256  {value.sha256}\n\n"
-                    f"{value.notes or '本次发布未提供版本说明。'}")
-                self.tabs.setCurrentWidget(self.notes)
                 if not value.newer:
                     self._reset("当前版本无需更新。", "current")
                 else:
                     self._record("found")
-                    self.status.setText(f"发现 v{value.number}。确认下载后只做校验，安装前会再次询问。")
+                    self._message(f"发现新版 v{value.number}   ·   {value.size / 1024**2:.1f} MB。下载后会再次请你确认安装。")
                     self.action.setText("确认下载")
                     self._busy(False)
             elif task == "download":
                 self._installer = value
                 self._record("verified")
-                self.status.setText("哈希与版本校验通过。确认后将退出助手并打开安装向导。便携版将另行安装。")
+                self._message("安装包已验证。确认后会退出助手并打开安装向导，绿色版会保留在原处。")
                 self.action.setText("退出并安装")
                 self._busy(False)
             return
 
     def refresh_environment(self):
-        if self._task:
+        if self._task or self._release:
             return
-        self._reset("正在检查本地环境…")
-        self.tabs.setCurrentWidget(self.output)
+        self._reset("正在检查本机环境…")
         self._local_work("environment", environment_report)
 
     def _local_work(self, task, function):
@@ -361,12 +555,13 @@ class MaintenanceDialog(QDialog):
         self._start(task, lambda _: function(directory, settings=settings, capture_status=capture, store=store))
 
     def save_feedback(self):
-        if not self._task:
-            self._reset("正在生成脱敏反馈包…")
+        if not self._task and not self._release:
+            self._reset("正在保存问题报告…")
             self._local_work("feedback", export_feedback)
 
     def _open_folder(self):
-        QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.directory / "feedback")))
+        if not QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.directory / "feedback"))):
+            self._message("未能打开文件夹，请尝试重新保存。")
 
     def check_update(self):
         if self._task or self.offline:
@@ -378,8 +573,7 @@ class MaintenanceDialog(QDialog):
             try:
                 updater.schedule_install(self._installer, self._release)
             except (updater.UpdateError, OSError) as exc:
-                self._reset(str(exc) if isinstance(exc, updater.UpdateError)
-                            else "无法启动更新助手。请稍后重试。", "failed")
+                self._reset(_failure("install", exc), "failed")
                 return
             self._record("schedule")
             self._installer = None  # The helper takes ownership after confirmation.
@@ -388,7 +582,7 @@ class MaintenanceDialog(QDialog):
         elif self._release:
             release, jobs = self._release, self._jobs
             self._record("download")
-            self.status.setText("正在下载安装包并校验 SHA-256 和程序版本…")
+            self._message(f"正在下载并验证 v{release.number}…")
 
             def download(token):
                 def progress(done, size):
@@ -397,5 +591,5 @@ class MaintenanceDialog(QDialog):
             self._start("download", download)
         else:
             self._record("check")
-            self.status.setText("正在检查 GitHub 正式版…")
+            self._message("正在检查新版本…")
             self._start("check", updater.check_latest)

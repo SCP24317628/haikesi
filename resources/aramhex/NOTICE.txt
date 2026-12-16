@@ -1,0 +1,13 @@
+AramHex 数据集 · 第 27 期
+作者 czgreat
+https://github.com/czgreat/aramhex-data/tree/data-v27
+https://github.com/czgreat/aramhex-data/blob/data-v27/DATA-SOURCES-16.24.md
+CC BY-NC 4.0 · 署名-非商业性使用 4.0 国际
+https://creativecommons.org/licenses/by-nc/4.0/
+许可原文见同目录 LICENSE.txt。作者未为本应用背书。
+
+国服常规模式 16.24，2026-12-10 至 2026-12-13，七个大区。
+原作者筛选有效对局 15,664,661 局。仅抽取英雄强化及命运之武器首件统计和相关名称、日期。
+本地合并压缩存储，以原始胜场和样本数计算败场与胜率。少于 3,000 人次标记小样本。
+五杀技能按结算持有统计，无法拆分开局和 18 级。命运之武器首件按作者筛选结果排列。
+洛、娜美、巴德含 16.23 第 25 期数据。佛耶戈的命运首件无记录。

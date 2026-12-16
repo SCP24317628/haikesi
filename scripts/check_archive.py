@@ -8,9 +8,13 @@ import ntpath
 from pathlib import Path
 import re
 import stat
+import sys
 import zipfile
 
 import pefile
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from haikesi import windows_version
 
 
 # Do not let a developer's installed redistributables satisfy missing imports.
@@ -69,14 +73,23 @@ def inspect_pe(data, main, imports):
             imports.update(row.dll.decode("ascii").lower() for row in getattr(pe, table, []))
         if main and getattr(pe, "VS_FIXEDFILEINFO", None):
             version = pe.VS_FIXEDFILEINFO[0]
+            require((version.FileVersionMS, version.FileVersionLS) ==
+                    (version.ProductVersionMS, version.ProductVersionLS), "different_product_version")
             return ".".join(str(i) for x in (version.FileVersionMS, version.FileVersionLS)
                             for i in (x >> 16, x & 65535))
 
 
-def verify(archive, report):
-    match = re.fullmatch(r"Haikesi-(\d+\.\d+\.\d+)(-preview\.\d+)?-win-x64\.zip", archive.name)
+def archive_version(name):
+    match = re.fullmatch(r"Haikesi-([0-9]+\.[0-9]+\.[0-9]+(?:-rc\.[0-9]+)?)-win-x64\.zip", name)
     require(match, "archive_name")
-    report["version"] = match[1] + (match[2] or "")
+    try:
+        return match[1], ".".join(map(str, windows_version(match[1])))
+    except ValueError as exc:
+        raise Failure("archive_name") from exc
+
+
+def verify(archive, report):
+    report["version"], expected = archive_version(archive.name)
     with archive.open("rb") as stream:
         report["archive_sha256"] = hashlib.file_digest(stream, "sha256").hexdigest()
         stream.seek(0)
@@ -116,10 +129,10 @@ def verify(archive, report):
     report.update(imports=len(imports), system_imports=len(external - unresolved),
                   unresolved_imports=len(unresolved))
     require(not unresolved, "unresolved_imports")
-    if not match[2]:
-        require(report["file_version"] == match[1] + ".0", "incorrect_file_version")
-        require({"_internal/THIRD_PARTY.md", "_internal/licenses/AramHex/LICENSE.txt",
-                 "_internal/licenses/Python/LICENSE.txt"} <= files.keys(), "missing_notices")
+    require(report["file_version"] == expected, "incorrect_file_version")
+    require({"_internal/THIRD_PARTY.md", "_internal/licenses/AramHex/LICENSE.txt",
+             "_internal/licenses/Python/LICENSE.txt", "_internal/resources/aramhex/LICENSE.txt",
+             "_internal/resources/aramhex/NOTICE.txt", "_internal/resources/aramhex/snapshot.json"} <= files.keys(), "missing_notices")
     report["passed"] = True
 
 

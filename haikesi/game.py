@@ -1,4 +1,4 @@
-"""Read-only, loopback-only League Client state discovery.
+"""Loopback-only League Client access. Normal polling remains read-only.
 
 LCU credentials exist only in a short-lived connection object in memory.  No
 request URL, response body or underlying exception is put in user-facing errors.
@@ -18,14 +18,144 @@ import requests
 from urllib3.exceptions import InsecureRequestWarning
 
 HEX_QUEUES = frozenset({2400, 2410, 3270})
+_CURRENT_SUMMONER = "/lol-summoner/v1/current-summoner"
 LCU_ROUTES = frozenset({
     "/lol-gameflow/v1/session",
     "/lol-gameflow/v1/gameflow-phase",
     "/lol-champ-select/v1/session",
+    _CURRENT_SUMMONER,
 })
 IN_GAME_PHASES = frozenset({"GameStart", "InProgress", "Reconnect"})
 _CLIENT_NAMES = {"leagueclient.exe", "leagueclientux.exe", "leagueclientuxrender.exe"}
 _AUTH_CLIENT_NAMES = frozenset({"leagueclient.exe", "leagueclientux.exe"})
+_ACCOUNT = re.compile(r"[A-Za-z0-9_-]{1,128}")
+_ROOM = re.compile(r"[A-Za-z0-9_~+-][A-Za-z0-9_@.+:~-]{0,255}")
+_MESSAGE_ID = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9_.:~-]{0,127}")
+DRAFT_CHAT_LIMIT = 220
+_CHATS = "/lol-chat/v1/conversations"
+
+
+def _valid_account(value):
+    return (isinstance(value, str) and bool(_ACCOUNT.fullmatch(value)) and bool(value.strip("0-"))
+            and value.lower() not in {"null", "undefined", "current-summoner"})
+
+
+@dataclass(frozen=True, repr=False)
+class DraftSeat:
+    cell: int
+    hero: str
+    puuid: str = ""
+    summoner_id: str = ""
+
+
+def _draft_seats(selection, state=None) -> tuple[DraftSeat, ...]:
+    """Preserve the client's displayed order, including unpicked and private slots."""
+    players = selection.get("myTeam")
+    if state is None:
+        state = GameState(queue_id=_queue_id(selection.get("queueId")),
+                          custom_game=selection.get("isCustomGame") is True)
+    if (not isinstance(players, list) or not report_size_ok(state, len(players))
+            or not _queue_compatible(selection.get("queueId"), state.queue_id)
+            or (state.queue_id == 3270 and state.custom_game != (selection.get("isCustomGame") is True))):
+        return ()
+    result = []
+    for row in players:
+        if not isinstance(row, dict):
+            return ()
+        cell = str(row.get("cellId"))
+        if not re.fullmatch(r"[0-9]{1,2}", cell):
+            return ()
+        own = cell == str(selection.get("localPlayerCellId"))
+        visible = own or (row.get("nameVisibilityType") in (None, "", "VISIBLE", "PUBLIC", "SHOWN")
+                          and not row.get("isAnonymous"))
+        account = row.get("puuid") if visible else None
+        if not _valid_account(account):
+            account = ""
+        sid = str(row.get("summonerId", "")) if visible else ""
+        result.append(DraftSeat(int(cell), _positive_id(row.get("championId")) or "", account,
+                                sid if re.fullmatch(r"[1-9][0-9]{0,19}", sid) else ""))
+    if len({s.cell for s in result}) != len(result) or not any(
+            str(s.cell) == str(selection.get("localPlayerCellId")) for s in result):
+        return ()
+    for attr in ("puuid", "summoner_id"):
+        values = [getattr(s, attr) for s in result if getattr(s, attr)]
+        if len(values) != len(set(values)):
+            return ()
+    return tuple(result)
+
+
+def _room_id(value):
+    """Normalize only a JID separator, never general URL escapes or a path."""
+    if not isinstance(value, str):
+        return ""
+    value = value.strip(" \t").replace("%40", "@")
+    if not _ROOM.fullmatch(value) or value.lower() in {"0", "null", "undefined"}:
+        return ""
+    local, at, domain = value.partition("@")
+    if at and (not domain or "@" in domain):
+        return ""
+    return local + at + domain.lower()
+
+
+def _draft_room(selection):
+    chat = selection.get("chatDetails")
+    if not isinstance(chat, dict):
+        return ""
+    # Some clients leave the primary field blank while supplying the room name.
+    return _room_id(chat.get("multiUserChatId")) or _room_id(chat.get("chatRoomName"))
+
+
+def _conversation_matches(expected, row):
+    # An opaque conversation ID may be accompanied by the actual room JID.
+    # Never let a bare ID override a conflicting fully-qualified room.
+    values = {_room_id(row.get(key)) for key in ("id", "jid", "pid")} - {""}
+    full = {value for value in values if "@" in value}
+    if full:
+        if len(full) != 1:
+            return False
+        jid = next(iter(full))
+        return expected == jid or expected == jid.partition("@")[0]
+    return expected.partition("@")[0] in values
+
+
+def _own_chat_message(message, owner, room):
+    """Only use a message attributed to the local seat, never text alone."""
+    if (not isinstance(message, dict) or message.get("type") != "chat"
+            or message.get("isHistorical", False) is not False
+            or any(key in message and _room_id(message[key]) != room
+                   for key in ("conversationId", "roomId"))):
+        return False
+    puuid = message.get("fromPuuid")
+    sid = str(message.get("fromSummonerId") or "")
+    if sid == "0":
+        sid = ""
+    if ((puuid and not _valid_account(puuid)) or (sid and not re.fullmatch(r"[1-9][0-9]{0,19}", sid))
+            or (puuid and owner.puuid and puuid != owner.puuid)
+            or (sid and owner.summoner_id and sid != owner.summoner_id)):
+        return False
+    return bool((puuid and puuid == owner.puuid) or (sid and sid == owner.summoner_id))
+
+
+def _match_id(data):
+    value = str(data.get("gameId") or "")
+    return value if re.fullmatch(r"[1-9][0-9]{0,19}", value) else ""
+
+
+@dataclass(frozen=True)
+class DraftSlots:
+    """Only champion IDs, in client order. An empty slot still occupies space."""
+    team: tuple[str | None, ...] = ()
+    bench: tuple[str | None, ...] = ()
+
+    @classmethod
+    def from_selection(cls, selection):
+        def slots(rows):
+            return tuple(_positive_id(row.get("championId")) if isinstance(row, dict) else None
+                         for row in rows) if isinstance(rows, list) else ()
+
+        team = slots(selection.get("myTeam"))
+        bench = slots(selection.get("benchChampions")) if selection.get("benchEnabled") is not False else ()
+        return cls(team if len(team) <= 5 else (), bench[:10])
 
 
 @dataclass
@@ -41,6 +171,133 @@ class GameState:
     game_root: Path | None = None
     error: str = ""
     bench_ids: list[str] = field(default_factory=list)
+    # Never include player identifiers or chat metadata in diagnostics or saved history.
+    draft_seats: tuple[DraftSeat, ...] = field(default=(), repr=False)
+    draft_room: str = field(default="", repr=False)
+    draft_slots: DraftSlots | None = None
+    match_seats: tuple[DraftSeat, ...] = field(default=(), repr=False)
+    custom_game: bool = False
+    draft_issue: str = ""
+    draft_flow_id: str = field(default="", repr=False)
+
+
+def report_size_ok(state: GameState, count: int) -> bool:
+    """Only an explicitly confirmed custom Mayhem game may have fewer than five allies."""
+    return type(count) is int and (count == 5 or (
+        state.queue_id == 3270 and state.custom_game is True and 1 <= count < 5))
+
+
+def _match_visible(row):
+    return (not row.get("isAnonymous") and
+            row.get("nameVisibilityType") in (None, "", "VISIBLE", "PUBLIC", "SHOWN"))
+
+
+def _match_seat(row, position=0):
+    visible = _match_visible(row)
+    account = row.get("puuid") if visible else None
+    sid = str(row.get("summonerId", "")) if visible else ""
+    return DraftSeat(position, _positive_id(row.get("championId")) or "",
+                     account if _valid_account(account) else "",
+                     sid if re.fullmatch(r"[1-9][0-9]{0,19}", sid) else "")
+
+
+def _same_player(a, b):
+    return bool((a.puuid and a.puuid == b.puuid) or
+                (a.summoner_id and a.summoner_id == b.summoner_id))
+
+
+def _conflict(a, b):
+    return any(left and right and left != right for left, right in (
+        (a.puuid, b.puuid), (a.summoner_id, b.summoner_id), (a.hero, b.hero)))
+
+
+def _match_roster(data, state, previous):
+    """Bind an explicitly identified local player to one team, never by name or row number."""
+    if (previous.game_id == state.game_id and previous.queue_id is not None
+            and previous.queue_id != state.queue_id):
+        return ()
+    prior = previous.match_seats if (
+        previous.connected and previous.is_hex and previous.custom_game == state.custom_game and
+        (previous.game_root, previous.game_id, previous.queue_id) ==
+        (state.game_root, state.game_id, state.queue_id)) else ()
+    prior_self = next((s for s in prior if s.hero == previous.hero_id), None)
+    local = data.get("localPlayer") or {}
+    rows = data.get("playerChampionSelections") or []
+    if (not isinstance(local, dict) or not _match_visible(local)
+            or not isinstance(rows, list) or not all(isinstance(r, dict) for r in rows)):
+        return ()
+    me = _match_seat(local)
+    if prior_self:
+        if _conflict(me, prior_self):
+            return ()
+        if not (me.puuid or me.summoner_id):
+            me = prior_self
+    if not (me.puuid or me.summoner_id):
+        return ()
+    teams = []
+    for key in ("teamOne", "teamTwo"):
+        team = data.get(key)
+        if team is None or team == []:
+            continue
+        if not isinstance(team, list) or not all(isinstance(r, dict) for r in team):
+            return ()
+        teams.append(tuple(_match_seat(r, i) for i, r in enumerate(team)))
+    # An incomplete or contradictory current roster cannot be repaired from an earlier poll.
+    selections = [_match_seat(row) for row in rows]
+    if not teams and all(_match_visible(r) for r in rows):
+        if (state.custom_game and any(s.puuid or s.summoner_id for s in selections)
+                and not any(_same_player(s, me) for s in selections)):
+            return ()
+        if prior:
+            teams = [prior]
+        elif state.custom_game:
+            # On a mid-match restart we can prove only our own identity here.
+            # LiveReader still has to confirm that there are no other allies.
+            teams = [(me,)]
+    players = [seat for team in teams for seat in team]
+    for attr in ("puuid", "summoner_id"):
+        values = [getattr(s, attr) for s in players if getattr(s, attr)]
+        if len(values) != len(set(values)):
+            return ()
+    found = [(team, s) for team in teams for s in team if _same_player(s, me)]
+    if len(found) != 1:
+        return ()
+    team, mine = found[0]
+    if (not report_size_ok(state, len(team)) or _conflict(mine, me)
+            or (prior and len(team) != len(prior))):
+        return ()
+    result = []
+    local_hero = None
+    for seat in team:
+        matched = [s for s in selections if _same_player(s, seat)]
+        if len(matched) > 1 or (matched and _conflict(seat, matched[0])):
+            return ()
+        hero = seat.hero or (matched[0].hero if matched else "")
+        if not hero and state.custom_game:
+            if seat.cell == mine.cell:
+                hero = me.hero
+            if not hero:
+                known = [s for s in prior if _same_player(s, seat) and not _conflict(s, seat)]
+                if len(known) == 1:
+                    hero = known[0].hero
+        if not hero:
+            return ()
+        seat = replace(seat, hero=hero)
+        if seat.cell == mine.cell:
+            if _conflict(seat, me) or (state.hero_id and state.hero_id != hero):
+                return ()
+            local_hero = hero
+        if prior:
+            old = next((s for s in prior if s.hero == hero), None)
+            if not old or _conflict(old, seat) or any(
+                    _same_player(s, seat) and s.hero != hero for s in prior):
+                return ()
+        result.append(seat)
+    if not local_hero or len({s.hero for s in result}) != len(team):
+        return ()
+    state.hero_id = local_hero
+    state.team_ids = [s.hero for s in result]
+    return tuple(result)
 
 
 def _live_hero(heroes: dict) -> str | None:
@@ -106,6 +363,14 @@ class _Connection:
 
 class _LCUError(Exception):
     pass
+
+
+class DraftChanged(_LCUError):
+    """A read before the actual write invalidated the original request."""
+
+
+class DraftUncertain(_LCUError):
+    """A write may already have been accepted. Never follow it with a second message."""
 
 
 def _game_root(path: Path) -> Path | None:
@@ -328,6 +593,72 @@ def _queue_id(value: Any) -> int | None:
     return int(parsed) if parsed is not None else None
 
 
+def _queue_compatible(value, queue_id):
+    # Zero means "not supplied", including when LCU serializes it as a string.
+    if value is None or value in ("", "0") or (type(value) is int and value == 0):
+        return True
+    return queue_id is not None and _queue_id(value) == queue_id
+
+
+def _current_draft(selection, data, *, display_only=False):
+    """A live matchmade draft can be newer than the gameflow summary.
+
+    Keep the room, roster and ID together. Never repair one draft with seats
+    from another. An undated, spectating or custom session cannot override
+    gameflow. The sender also verifies the actual active room before writing.
+    """
+    queue = data.get("queue") or {}
+    if not isinstance(queue, dict):
+        return False
+    mode = _queue_id(selection.get("queueId"))
+    if (mode not in (2400, 2410) or not _match_id(selection)
+            or selection.get("isSpectating") is not False or selection.get("isCustomGame") is not False
+            or data.get("isCustomGame")
+            or selection.get("benchEnabled") is not True):
+        return False
+    for value in (queue.get("id"), data.get("queueId")):
+        if not _queue_compatible(value, mode) and _queue_id(value) not in (2400, 2410):
+            return False
+    timer = selection.get("timer")
+    if not isinstance(timer, dict) or timer.get("phase") not in ("BAN_PICK", "FINALIZATION"):
+        return False
+    epoch, left = timer.get("internalNowInEpochMs"), timer.get("adjustedTimeLeftInPhase")
+    if (type(epoch) is not int or type(left) is not int or not 0 < left <= 120000
+            or not -2500 <= time.time() * 1000 - epoch < left + 1000):
+        return False
+    if display_only:
+        return True
+    seats = _draft_seats(selection)
+    if len(seats) != 5 or not all(s.puuid or s.summoner_id for s in seats) or not _draft_room(selection):
+        return False
+    local = data.get("localPlayer")
+    if isinstance(local, dict):
+        me = _match_seat(local)
+        own = next(s for s in seats if str(s.cell) == str(selection["localPlayerCellId"]))
+        if ((me.puuid and me.puuid != own.puuid) or
+                (me.summoner_id and me.summoner_id != own.summoner_id)):
+            return False
+    return True
+
+
+def _custom_match(session, data, queue_id, previous, root):
+    """Carry a verified custom queue through zero placeholders in this same match only."""
+    game_id = _match_id(data)
+    queue = data.get("queue") or {}
+    if (not game_id or not isinstance(queue, dict)
+            or not _queue_compatible(queue.get("id"), 3270)
+            or not _queue_compatible(data.get("queueId"), 3270)):
+        return False
+    markers = [obj["isCustomGame"] for obj in (session, data) if "isCustomGame" in obj]
+    if any(marker is not True for marker in markers):
+        return False
+    if queue_id == 3270 and markers:
+        return True
+    return (previous.connected and previous.custom_game and previous.queue_id == 3270
+            and previous.phase in {"ChampSelect", *IN_GAME_PHASES}
+            and previous.game_root == root and previous.game_id == game_id)
+
+
 def _argument_value(arguments: list[str], flag: str) -> str | None:
     """Parse one explicitly requested flag, rejecting conflicting duplicates."""
     values = []
@@ -380,9 +711,12 @@ class GameClient:
         self._generation = 0
         self._local_summoner: str | None = None
         self._game_missing_since: float | None = None
+        self._profile_scope = None
+        self._profile_retry_at = 0.
 
     def close(self) -> None:
         self._connection = None
+        self._profile_scope = None
         self._session.close()
 
     def _discover(self) -> _Connection | None:
@@ -419,16 +753,29 @@ class GameClient:
         return None
 
     def _get(self, route: str) -> Any:
-        if route not in LCU_ROUTES or self._connection is None:
+        if route not in LCU_ROUTES:
             raise _LCUError("本地客户端请求未允许")
+        return self._read(route)
+
+    def _read(self, route: str, *, session=None) -> Any:
         connection = self._connection
+        if connection is None or not (route in LCU_ROUTES or route == _CHATS or
+                re.fullmatch(r"/lol-summoner/v1/summoners/[1-9][0-9]{0,19}", route) or
+                re.fullmatch(r"/lol-match-history/v1/products/lol/[A-Za-z0-9_-]{1,128}/matches"
+                             r"\?begIndex=[0-9]{1,2}&endIndex=[0-9]{1,2}", route)):
+            raise _LCUError("本地客户端请求未允许")
+        # A cold five-player lookup can serialize inside the client. Leave the
+        # fast gameflow/room timeout alone and prioritize everyone's first page.
+        read_timeout = 1.2
+        if route.startswith("/lol-match-history/v1/"):
+            read_timeout = 4.5 if "?begIndex=0&" in route else 2.35
         try:
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore", InsecureRequestWarning)
-                response = self._session.get(
+                response = (session or self._session).get(
                     f"https://127.0.0.1:{connection.port}{route}",
                     auth=("riot", connection.password), verify=False,
-                    timeout=(0.7, 1.2), allow_redirects=False,
+                    timeout=(0.7, read_timeout), allow_redirects=False,
                 )
             try:
                 if response.status_code != 200 or len(response.content) > 4 * 1024 * 1024:
@@ -439,9 +786,253 @@ class GameClient:
         except (requests.RequestException, ValueError, OSError):
             raise _LCUError("本地客户端连接失败") from None
 
+    def draft_history(self, seat: DraftSeat, active):
+        """Read up to five 20-game pages. No lookup of masked players or other teams."""
+        initial = self._last
+
+        def permitted():
+            state = self._last
+            if (not state.connected or not state.is_hex or self._connection is None
+                    or not state.game_id or state.queue_id not in HEX_QUEUES
+                    or (state.game_root, state.game_id, state.queue_id, state.phase, state.custom_game)
+                    != (initial.game_root, initial.game_id, initial.queue_id, initial.phase, initial.custom_game)):
+                return False
+            if state.phase == "ChampSelect":
+                return (bool(state.draft_room) and state.draft_room == initial.draft_room
+                        and state.draft_seats == initial.draft_seats
+                        and report_size_ok(state, len(state.draft_seats)) and seat in state.draft_seats)
+            return (state.phase == "InProgress" and state.in_game
+                    and state.match_seats == initial.match_seats
+                    and report_size_ok(state, len(state.match_seats)) and seat in state.match_seats)
+
+        if not permitted() or not active() or not (seat.puuid or seat.summoner_id):
+            return
+        account = seat.puuid
+        # Reserve time for rechecking the team, room and foreground. Never
+        # discard a valid earlier page just because subsequent pages are slow.
+        next_page_until = time.monotonic() + 5.5
+        with requests.Session() as history:
+            history.trust_env = False
+            if not account and seat.summoner_id:
+                profile = self._read("/lol-summoner/v1/summoners/" + seat.summoner_id, session=history)
+                if not isinstance(profile, dict) or str(profile.get("summonerId")) != seat.summoner_id:
+                    return
+                account = profile.get("puuid")
+            if not _valid_account(account):
+                return
+            for start in range(0, 100, 20):
+                if not permitted() or not active() or (start and time.monotonic() >= next_page_until):
+                    return
+                route = (f"/lol-match-history/v1/products/lol/{account}/matches"
+                         f"?begIndex={start}&endIndex={start+19}")
+                payload = self._read(route, session=history)
+                games = payload.get("games") if isinstance(payload, dict) else None
+                rows = games.get("games") if isinstance(games, dict) else games
+                if not permitted() or not isinstance(rows, list) or not rows:
+                    return
+                yield account, rows[:100-start]
+                if len(rows) != 20:
+                    return
+
+    def draft_conversation(self) -> str | None:
+        """Return a single verified champion-select conversation, never a party or direct chat."""
+        state = self._last
+        if not (state.connected and state.phase == "ChampSelect" and state.is_hex
+                and state.game_id and state.queue_id in HEX_QUEUES
+                and report_size_ok(state, len(state.draft_seats)) and state.draft_room):
+            return None
+        rows = self._read(_CHATS)
+        if not isinstance(rows, list):
+            raise _LCUError("无法确认选人聊天室")
+        rooms = [r for r in rows if isinstance(r, dict) and r.get("type") == "championSelect"]
+        if not rooms:
+            return None
+        if state.draft_flow_id and len(rooms) != 1:
+            raise _LCUError("有多个选人房间，无法确认当前队聊")
+        # A lone conversation could still belong to a previous draft. Require
+        # an explicit binding, allowing short names but not conflicting JIDs.
+        rooms = [r for r in rooms if _conversation_matches(state.draft_room, r)]
+        if len(rooms) != 1:
+            raise _LCUError("无法确认选人聊天室")
+        room = _room_id(rooms[0].get("id"))
+        if not room:
+            raise _LCUError("无法确认选人聊天室")
+        return room
+
+    def post_draft_report(self, room: str, body: str, active) -> str:
+        """Only a fresh, user-triggered report may write to the current team chat."""
+        connection = self._connection
+        if (not connection or not isinstance(room, str) or not _ROOM.fullmatch(room)
+                or not isinstance(body, str) or not body.startswith("【海克斯选人】")
+                or len(body) > DRAFT_CHAT_LIMIT or not body.isprintable()
+                or not active() or self.draft_conversation() != room
+                or self._get("/lol-gameflow/v1/gameflow-phase") != "ChampSelect" or not active()):
+            raise DraftChanged("选人状态已变化")
+        selection = self._get("/lol-champ-select/v1/session")
+        if (not isinstance(selection, dict) or _draft_seats(selection, self._last) != self._last.draft_seats
+                or not _queue_compatible(selection.get("queueId"), self._last.queue_id)
+                or (_match_id(selection) and _match_id(selection) != self._last.game_id)
+                or _draft_room(selection) != self._last.draft_room
+                or not active()):
+            raise DraftChanged("队伍刚刚发生变化")
+        state = self._last
+        if state.draft_flow_id:
+            # Recheck both sides of a delayed transition. A new flow ID or
+            # expired room must not turn a pending F6 into a cross-game post.
+            data = self._get("/lol-gameflow/v1/session").get("gameData") or {}
+            if (not isinstance(data, dict) or _match_id(selection) != state.game_id
+                    or _match_id(data) not in (state.game_id, state.draft_flow_id)
+                    or not _current_draft(selection, data) or not active()):
+                raise DraftChanged("本局选人状态已变化")
+        owner = next(s for s in state.draft_seats if str(s.cell) == str(selection["localPlayerCellId"]))
+        try:
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", InsecureRequestWarning)
+                response = self._session.post(
+                    f"https://127.0.0.1:{connection.port}{_CHATS}/{room}/messages",
+                    json={"type": "chat", "body": body}, auth=("riot", connection.password),
+                    verify=False, timeout=(.7, 1.6), allow_redirects=False)
+            try:
+                if response.status_code in (400, 401, 403, 404, 405, 409, 413, 422, 429):
+                    raise _LCUError("选人队聊拒绝了消息")
+                if response.status_code not in (200, 201, 204):
+                    raise DraftUncertain("客户端未确认发送")
+            finally:
+                response.close()
+        except (requests.RequestException, ValueError, OSError):
+            raise DraftUncertain("客户端未确认发送") from None
+        # The write was accepted. A failed check must never become a send failure
+        # or authorize an automatic retry, including during a loading transition.
+        try:
+            if response.status_code == 204 or len(response.content) > 32768:
+                return "unconfirmed"
+            return self._draft_receipt(connection, state, owner, room, body, response.json(), active)
+        except Exception:
+            return "unconfirmed"
+
+    def _draft_receipt(self, connection, state, owner, room, body, receipt, active):
+        """Read just this POST's own message once. No history or last-message fallback."""
+        if (not state.game_id.isdecimal() or not room or _room_id(room) != room
+                or (state.hero_id and owner.hero != state.hero_id)
+                or not _own_chat_message(receipt, owner, room) or receipt.get("body") != body
+                or receipt.get("isDeleted") is True or receipt.get("isRetracted") is True):
+            return "unconfirmed"
+        mid = receipt.get("id")
+        if (not isinstance(mid, str) or not _MESSAGE_ID.fullmatch(mid)
+                or mid.lower() in {"0", "null", "undefined"} or not active()):
+            return "unconfirmed"
+
+        def current():
+            if (not active() or self._connection is not connection or self._last is not state
+                    or self._get("/lol-gameflow/v1/gameflow-phase") != "ChampSelect"):
+                return False
+            selection = self._get("/lol-champ-select/v1/session")
+            if (_draft_room(selection) != state.draft_room
+                    or str(selection.get("localPlayerCellId")) != str(owner.cell)
+                    or _draft_seats(selection, state) != state.draft_seats):
+                return False
+            data = self._get("/lol-gameflow/v1/session")["gameData"]
+            if state.draft_flow_id:
+                return (_match_id(selection) == state.game_id
+                        and _match_id(data) in (state.game_id, state.draft_flow_id)
+                        and _current_draft(selection, data)
+                        and self._connection is connection and self._last is state and active())
+            ids = {_match_id(selection), _match_id(data)} - {""}
+            return (ids == {state.game_id}
+                    and _queue_compatible(data.get("queueId"), state.queue_id)
+                    and _queue_compatible((data.get("queue") or {}).get("id"), state.queue_id)
+                    and self._connection is connection and self._last is state and active())
+
+        time.sleep(.8)
+        if not current():
+            return "unconfirmed"
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", InsecureRequestWarning)
+            response = self._session.get(
+                f"https://127.0.0.1:{connection.port}{_CHATS}/{room}/messages/{mid}",
+                auth=("riot", connection.password), verify=False,
+                timeout=(.3, .7), allow_redirects=False)
+        try:
+            if response.status_code in (404, 410):
+                result = "missing"
+            elif response.status_code == 200 and len(response.content) <= 32768:
+                message = response.json()
+                if not _own_chat_message(message, owner, room) or message.get("id") != mid:
+                    return "unconfirmed"
+                if message.get("isDeleted") is True or message.get("isRetracted") is True:
+                    result = "missing"
+                elif message.get("body") == body:
+                    result = "retained"
+                else:
+                    return "unconfirmed"
+            else:
+                return "unconfirmed"
+        finally:
+            response.close()
+        return result if current() else "unconfirmed"
+
+    def _profile_roster(self, session, data, state):
+        """Resolve a missing localPlayer on mid-game startup without caching a second identity."""
+        if (state.phase != "InProgress" or state.queue_id not in (2400, 2410)
+                or state.custom_game or _match_id(data) != state.game_id
+                or any(obj.get("isCustomGame") or str(obj.get("gameType", "")).upper() in ("CUSTOM", "CUSTOM_GAME")
+                       for obj in (session, data))):
+            return ()
+        # Do not reinterpret an existing identity, a hidden player or a failed
+        # same-game consistency check as permission to look up someone else.
+        previous = self._last
+        if (previous.game_id == state.game_id and
+                (previous.match_seats or previous.queue_id not in (None, state.queue_id)
+                 or previous.game_root != state.game_root)):
+            return ()
+        local = data.get("localPlayer")
+        if local is None:
+            local = {}
+        if (not isinstance(local, dict) or not _match_visible(local)
+                or any(local.get(k) for k in ("puuid", "summonerId", "obfuscatedPuuid", "obfuscatedSummonerId"))):
+            return ()
+        if not any(isinstance(team, list) and len(team) == 5
+                   and all(isinstance(p, dict) and _match_visible(p) for p in team)
+                   for team in (data.get("teamOne"), data.get("teamTwo"))):
+            return ()
+        scope = (state.game_root, state.game_id, state.queue_id)
+        now = time.monotonic()
+        if scope == self._profile_scope and now < self._profile_retry_at:
+            return ()
+        self._profile_scope, self._profile_retry_at = scope, now + 15.
+        connection = self._connection
+        try:
+            profile = self._get(_CURRENT_SUMMONER)
+            if not isinstance(profile, dict) or not _match_visible(profile):
+                return ()
+            me = _match_seat(profile)
+            if (not (me.puuid or me.summoner_id)
+                    or (profile.get("puuid") and not me.puuid)
+                    or (profile.get("summonerId") and not me.summoner_id)):
+                return ()
+            if self._get("/lol-gameflow/v1/gameflow-phase") != "InProgress":
+                return ()
+            current = self._get("/lol-gameflow/v1/session")
+            latest = current.get("gameData") if isinstance(current, dict) else None
+            if (self._connection is not connection or self._last is not previous or not isinstance(latest, dict)
+                    or _match_id(latest) != state.game_id
+                    or any(current.get(k) != session.get(k) for k in ("isCustomGame", "gameType"))
+                    or any(latest.get(k) != data.get(k) for k in (
+                        "queue", "queueId", "isCustomGame", "gameType", "localPlayer",
+                        "teamOne", "teamTwo", "playerChampionSelections"))):
+                return ()
+        except (_LCUError, KeyError):
+            # An unavailable optional profile must not disconnect an otherwise healthy poll.
+            return ()
+        bound = dict(local, puuid=me.puuid, summonerId=me.summoner_id)
+        return _match_roster(dict(data, localPlayer=bound), state, previous)
+
     def _disconnected(self) -> GameState:
         self._connection = None
+        self._profile_scope = None
         previous = self._last
+        if previous.match_seats:
+            self._last = replace(previous, match_seats=())
         # A lost LCU connection is not evidence that the match has ended.
         if previous.in_game:
             running = _game_process_running()
@@ -461,7 +1052,8 @@ class GameClient:
                 self._game_missing_since = None
             return GameState(False, previous.phase, previous.hero_id, list(previous.team_ids),
                              previous.game_id, previous.queue_id, previous.is_hex, True,
-                             previous.game_root, "客户端连接中断；保留局内状态，等待重连")
+                             previous.game_root, "客户端连接中断；保留局内状态，等待重连",
+                             custom_game=previous.custom_game)
         return GameState(game_root=previous.game_root or self._preferred,
                          error="等待英雄联盟客户端；可手动选择英雄")
 
@@ -491,7 +1083,11 @@ class GameClient:
             queue_id = _queue_id(queue.get("id")) if isinstance(queue, dict) else None
             if queue_id is None:
                 queue_id = _queue_id(game_data.get("queueId"))
-            game_id = _positive_id(game_data.get("gameId")) or ""
+            game_id = _match_id(game_data)
+            custom_game = phase in IN_GAME_PHASES and _custom_match(
+                session, game_data, queue_id, self._last, self._connection.root)
+            if custom_game:
+                queue_id = 3270
             entering_selection = phase == "ChampSelect" and self._last.phase != "ChampSelect"
             if entering_selection:
                 self._generation += 1
@@ -507,12 +1103,25 @@ class GameClient:
             hero_id = self._last.hero_id if same_match else None
             team_ids = list(self._last.team_ids) if same_match else []
             bench_ids = []
+            draft_flow_id = ""
             if phase == "ChampSelect":
                 selection = self._get("/lol-champ-select/v1/session")
                 if not isinstance(selection, dict) or not isinstance(selection.get("myTeam", []), list):
                     raise _LCUError("选人状态格式异常")
                 if queue_id is None:
                     queue_id = _queue_id(selection.get("queueId"))
+                if not _match_id(game_data) and _match_id(selection):
+                    game_id = _match_id(selection)
+                # A dated, active five-player selection owns its own room.
+                # Do not discard both badges and F6 just because the separate
+                # gameflow summary still describes the preceding room.
+                if (_match_id(game_data) and not session.get("isCustomGame")
+                        and ((_match_id(selection) and _match_id(selection) != game_id)
+                             or not _queue_compatible(selection.get("queueId"), queue_id)
+                             or not _queue_compatible(game_data.get("queueId"), queue_id))
+                        and _current_draft(selection, game_data)):
+                    draft_flow_id = _match_id(game_data)
+                    game_id, queue_id = _match_id(selection), _queue_id(selection.get("queueId"))
                 # Some client versions serialize a cell number as a string.
                 # Zero is a valid seat, unlike a champion ID of zero.
                 local_cell = str(selection.get("localPlayerCellId"))
@@ -553,7 +1162,45 @@ class GameClient:
                 self._local_summoner = None
             result = GameState(True, phase, hero_id, team_ids, game_id, queue_id,
                                queue_id in HEX_QUEUES, phase in IN_GAME_PHASES,
-                               self._connection.root, "", bench_ids)
+                               self._connection.root, "", bench_ids, custom_game=custom_game)
+            confirmed_queue = (result.is_hex and isinstance(queue, dict)
+                               and _queue_compatible(queue.get("id"), queue_id)
+                               and _queue_compatible(game_data.get("queueId"), queue_id))
+            if phase == "ChampSelect":
+                result.draft_flow_id = draft_flow_id
+                confirmed_queue = confirmed_queue or bool(draft_flow_id)
+                matches = (not (_match_id(selection) and _match_id(selection) != game_id)
+                           and _queue_compatible(selection.get("queueId"), queue_id))
+                if selection.get("isSpectating") is True:
+                    result.draft_issue = "draft_spectating"
+                elif ((matches and (result.is_hex or queue_id is None))
+                      or (not session.get("isCustomGame") and _current_draft(selection, game_data, display_only=True))):
+                    result.draft_slots = DraftSlots.from_selection(selection)
+                if result.is_hex and selection.get("isSpectating") is not True:
+                    result.custom_game = (confirmed_queue and matches and queue_id == 3270
+                                          and selection.get("isCustomGame") is True)
+                    result.draft_room = _draft_room(selection)
+                    if confirmed_queue and matches:
+                        seats = _draft_seats(selection, result)
+                        if result.draft_room:
+                            result.draft_seats = seats
+                        if (seats and hero_id and (_match_id(game_data) or _match_id(selection))
+                                and len({s.hero for s in seats if s.hero}) == len(seats)):
+                            result.match_seats = seats
+                    if _match_id(selection) and _match_id(selection) != game_id:
+                        result.draft_issue = "draft_id_conflict"
+                    elif not confirmed_queue or not matches:
+                        result.draft_issue = "draft_queue_conflict"
+                    elif not result.draft_room:
+                        result.draft_issue = "draft_wait_room"
+                    elif not result.draft_seats:
+                        result.draft_issue = "draft_wait_seats"
+                    elif draft_flow_id:
+                        result.draft_issue = "draft_current"
+            elif phase in IN_GAME_PHASES and confirmed_queue and _match_id(game_data):
+                result.match_seats = _match_roster(game_data, result, self._last)
+                if not result.match_seats:
+                    result.match_seats = self._profile_roster(session, game_data, result)
             self._last = result
             self._game_missing_since = None
             return result

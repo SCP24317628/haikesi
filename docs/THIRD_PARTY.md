@@ -1,6 +1,8 @@
 # 第三方组件、模型与数据来源
 
-适用于 Windows x64 安装版和绿色版 1.0.1，文档修订日期为 2026-12-14。精确安装版本、依赖关系、许可原文路径与 SHA-256 见 [licenses/inventory.json](licenses/inventory.json)。该清单包含构建和测试环境中的包，不能据此认定每个包都已被 PyInstaller 装入运行包。以构建产物清单为准。
+适用于 Windows x64 纯净版 3.0 的候选版和正式版，涵盖安装版与绿色版。精确安装版本、依赖关系、许可原文路径与 SHA-256 见 [licenses/inventory.json](licenses/inventory.json)。该清单包含构建和测试环境中的包，不能据此认定每个包都已被 PyInstaller 装入运行包。以构建产物清单为准。
+
+选人和局内战绩简报的队内称号和海斗分计算参考 [WJZ-P/sona 的公开设计](https://github.com/WJZ-P/sona/tree/f820bd0bc17c279da14bedbd57c620f321a1715f)，上游项目采用 [AGPL-3.0](https://github.com/WJZ-P/sona/blob/f820bd0bc17c279da14bedbd57c620f321a1715f/LICENSE)。本助手使用 Python 独立实现，基于本机客户端可见的游戏记录统计。历史范围和可用数据不同，分档可能与 Sona 不同。
 
 安装程序由 [Inno Setup](https://jrsoftware.org/isinfo.php) 6.7.3 制作，版权归 Jordan Russell 和 Martijn Laan 等作者所有。简体中文安装向导采用 [Inno Setup 的社区译文](https://github.com/jrsoftware/issrc/blob/is-6_7_4/Files/Languages/Unofficial/ChineseSimplified.isl)，原译文和作者信息保留在源码仓库的 `packaging/ChineseSimplified.isl`。本项目在安装脚本中单独定义产品说明。
 
@@ -66,7 +68,7 @@ PySide6/Shiboken6 的发行包 METADATA 明确提供 LGPL/GPL 许可选项，但
 
 完整许可见 `licenses/AramHex/LICENSE.txt`。修改说明见 `licenses/AramHex/MODIFICATIONS.md`，源码旁也保留对应文件。
 
-本项目将远程配置替换成固定本地参数，移除原数据字典导入，要求显式离线模型路径、禁止模型下载回退，适配 RapidOCR 3.10，新增 OCR 置信度门槛及独立结果过期/变化撤销处理。没有包含 AramHex 的统计、人工覆盖、云控、遥测、私有模块和自动更新。
+本项目将远程配置替换成固定本地参数，移除原数据字典导入，要求显式离线模型路径、禁止模型下载回退，适配 RapidOCR 3.10，新增 OCR 置信度门槛及独立结果过期/变化撤销处理。识别模块不包含 AramHex 云控、遥测或更新器。下述统计数据另行授权。
 
 ## 5. OCR 模型的单独归属
 
@@ -88,12 +90,25 @@ RapidOCR 程序代码与模型权重是分别受版权保护的组成部分。�
 
 腾讯 101 统计、英雄/强化/装备资料和图标均来自腾讯公开接口与 `game.gtimg.cn`。腾讯 101 快照保存各资源的 URL、下载时间、统计日期及内容哈希。未明确提供的版本不猜测。
 
-五杀摇滚使用[腾讯强化字典](https://game.gtimg.cn/images/lol/act/img/js/kiwi/kiwi_augments.json)的键位映射。技能名由 `scripts/update_spell_names.py` 从[腾讯英雄资料](https://game.gtimg.cn/images/lol/act/img/js/hero/1.js)按英雄 ID 和技能键提取，随包技能页标注版本为 16.23。Q、W、E 优先级与理由为助手自行整理的建议。
+五杀摇滚使用[腾讯强化字典](https://game.gtimg.cn/images/lol/act/img/js/kiwi/kiwi_augments.json)的键位映射。技能名由 `scripts/update_spell_names.py` 从[腾讯英雄资料](https://game.gtimg.cn/images/lol/act/img/js/hero/1.js)按英雄 ID 和技能键提取，随包技能页标注版本为 16.23。技能候选卡上的胜率根据 AramHex 中本英雄结算持有该技能强化的胜场和样本数计算。统计未区分开局和 18 级，无法据此推算技能强化的出现概率。
 
 腾讯及游戏相关权利人的数据、名称、图像和商标不因本项目复用 MIT 识别代码而成为 MIT 内容。界面应保持“腾讯101”来源标注，不宣称本助手得到腾讯、虎牙、PaddleOCR 或其他组件作者的赞助或官方授权。这里的“官方数据”描述数据来源。
 
 不包含原虎牙程序二进制、虎牙品牌图标或原广告/直播组件。应用的腾讯数据白名单不用于下载组件源码或许可文件。许可补齐仅发生在开发阶段，归档后供离线阅读。
 
-## 7. 维护检查
+## 7. ARAMKit 品质分布与强化联动
+
+本局速览参考 ARAMKit 16.24 全段位公开统计，资料页标注更新日期为 2026-12-15。
+
+- [强化品质分布](https://aramkit.cn/zh-CN/augment-rarity)提供四轮品质序列的历史分布。按已经发出的 1 至 3 轮品质顺序汇总 81 种序列，计算 39 种已知顺序下的下一轮条件概率。数据四舍五入到 0.1%，各项相加可能略偏离 100%。只用于普通强化轮次。
+- [卡莎资料](https://aramkit.cn/zh-CN/champions/kaisa)提供卡莎同时选择「虚幻武器」和「小蜜蜂！！！」的历史胜率。该统计仅标在对应英雄和组合上。其他标注「效果推断」的文字根据腾讯强化说明整理，未声称存在相应的胜率统计。
+
+助手仅随包保存所列统计结果，不在对局中请求 ARAMKit，也不包含其程序、页面或界面素材。ARAMKit 的名称与资料权利归相关权利人所有。下文的 AramHex 数据许可和上文的 MIT 代码许可均不延伸至 ARAMKit。再次分发时应分别核对相关权利与使用条件。
+
+## 8. 维护检查
 
 修改依赖或模型时，更新依赖锁和本表。重新收集原文，验证模型哈希，检查 PyInstaller 实际包含文件，保留原有 NOTICE 与修改记录。若包元数据未声明许可，不自动把它视为公有领域或继承主程序许可，应使用发行包原文和对应版本来源补齐。
+
+## AramHex 数据集
+
+专项统计来自 [czgreat/aramhex-data 第 27 期](https://github.com/czgreat/aramhex-data/tree/data-v27)，按 [CC BY-NC 4.0](https://creativecommons.org/licenses/by-nc/4.0/) 非商业许可使用。随包原文见 `resources/aramhex/LICENSE.txt`。本地提取 16.24 国服常规模式英雄强化终局持有胜场、样本数及命运之武器首件装备，保留原始计数，合并存储，负场与比例由计数换算。提取和变化见 `scripts/import_aramhex.py` 与 `resources/aramhex/NOTICE.txt`。原作者未为本工具背书。
