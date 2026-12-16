@@ -187,7 +187,7 @@ if __name__ == "__main__":
         assert all(w.height() >= w.heightForWidth(w.width()) for w in labels if w.wordWrap())
         options = [w for w in d.tabs.currentWidget().findChildren(QCheckBox) if w.isVisible()]
         shortcuts = " ".join(w.text() for w in labels + options)
-        assert all(t in shortcuts for t in ("F6", "F8", "阵容教练", "按英雄名")) and "F7" not in shortcuts
+        assert all(t in shortcuts for t in ("F6", "F7", "F8", "阵容教练", "按英雄名", "对方排名", "所有人频道 /all"))
         assert "每按一次发一条" in shortcuts and "称号只用文字" in shortcuts
         assert "另显示海斗综合分" not in shortcuts and "发送两行" not in shortcuts
         d.cancel.click()

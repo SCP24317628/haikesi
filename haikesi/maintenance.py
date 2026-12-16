@@ -58,7 +58,7 @@ _NETWORK = "连接更新服务失败，请检查网络后重试。"
 def _public_notes(notes: str) -> str:
     """Older release notes can mix shortcut instructions and unrelated changes."""
     private = re.compile(r"(?<![a-z0-9])F[678](?![a-z0-9])|简报|队聊|补发|全队可见|逐楼发送|"
-                         r"关闭聊天框|局内消息|队友收件|阵容教练|教练建议|/team\b", re.IGNORECASE)
+                         r"关闭聊天框|局内消息|队友收件|阵容教练|教练建议|对方排名|所有人频道|/(?:team|all)\b", re.IGNORECASE)
     kept = []
     hidden_section = 0
     for line in notes.splitlines():

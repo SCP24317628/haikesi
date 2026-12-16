@@ -1,4 +1,4 @@
-"""F6 reports use seat numbers in champion select and trusted champion names in game."""
+"""Report formats use seat numbers in champion select and trusted champion names in game."""
 from __future__ import annotations
 
 from dataclasses import replace
@@ -30,6 +30,40 @@ def _trusted_names():
 
 def champion_name(hero_id: str) -> str:
     return _trusted_names().get(hero_id, "")
+
+
+def opponent_lines(hero_ids, rows, limit):
+    """Use the same relative ranks as the allied report, ordered by title."""
+    rows = clean_rows(rows, limit)
+    names = [champion_name(h) for h in hero_ids]
+    if (len(names) != 5 or len(rows) != 5 or not all(rows)
+            or not all(names) or len(set(names)) != len(names)):
+        raise ValueError("对方英雄或战绩不完整")
+    ranked = dict(zip(labels(rows), names, strict=True))
+    return "\n".join(f"{title} {ranked[icon]}" for icon, title in _MATCH_TITLES.items() if icon in ranked)
+
+
+def valid_opponent_line(line):
+    if not isinstance(line, str):
+        return False
+    grade, _, name = line.partition(" ")
+    return grade in _MATCH_TITLES.values() and name in _trusted_names().values()
+
+
+def valid_opponent_lines(text, hero_ids):
+    """Only accept the expected ranks and each of the verified enemy champions once."""
+    if not isinstance(text, str) or len(hero_ids) != 5:
+        return False
+    names = {champion_name(h) for h in hero_ids}
+    lines = text.split("\n")
+    if "" in names or len(names) != len(hero_ids) or len(lines) != len(hero_ids):
+        return False
+    for title, line in zip(_MATCH_TITLES.values(), lines):
+        grade, _, name = line.partition(" ")
+        if grade != title or name not in names:
+            return False
+        names.remove(name)
+    return not names
 
 
 def clean_rows(rows, limit) -> list[Stats | None]:

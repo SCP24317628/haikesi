@@ -303,7 +303,7 @@ def test_hold_tab_in_game_does_not_consume_key_or_send_chat(ui, monkeypatch, ena
     c.events.game.emit(state)
     expected = {}
     if enabled:
-        expected.update({c.match_key: ("F6", 0), c.match_coach_key: ("F8", 0)})
+        expected.update({c.match_key: ("F6", 0), c.opponent_key: ("F7", 0), c.match_coach_key: ("F8", 0)})
     assert ui.keys == expected
     assert c.guide_timer.isActive()
     assert c.current_context is None

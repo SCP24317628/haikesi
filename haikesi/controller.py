@@ -475,6 +475,10 @@ class Controller(QObject):
         # Different IDs keep a delayed champion-select WM_HOTKEY out of the game.
         self.report_key = HotkeyFilter(self.report_hotkey, 0x484E, poll_fallback=True)
         self.match_key = HotkeyFilter(self.send_match_report, 0x4850, poll_fallback=True)
+        self.opponent_key = HotkeyFilter(lambda: self.send_match_report(opponent=True), 0x4853,
+                                         poll_fallback=True, binding=draft_chat.OPPONENT_KEY)
+        self.opponent_registered = False
+        self.opponent_cooldown = 0.
         self.draft_coach_key = HotkeyFilter(self.draft_coach_hotkey, 0x4851, poll_fallback=True,
                                             binding=draft_chat.COACH_KEY)
         self.match_coach_key = HotkeyFilter(lambda: self.send_match_report(coach=True), 0x4852,
@@ -501,7 +505,8 @@ class Controller(QObject):
         self.guide_timer.timeout.connect(self.poll_guide_keys)
         self.report_request = None
         self.report_cooldown = 0.0
-        self.shortcuts = (self.report_key, self.match_key, self.draft_coach_key, self.match_coach_key)
+        self.shortcuts = (self.report_key, self.match_key, self.opponent_key,
+                          self.draft_coach_key, self.match_coach_key)
         for key in self.shortcuts:
             QApplication.instance().installNativeEventFilter(key)
         view.setup_tray(self)
@@ -582,6 +587,7 @@ class Controller(QObject):
             return
         self.shortcut_scope = scope
         self.match_scope, self.match_registered = in_match, False
+        self.opponent_registered = False
         self.draft_registered = False
         self.draft_coach_registered = self.match_coach_registered = False
         if scope != "draft":
@@ -616,9 +622,11 @@ class Controller(QObject):
         elif scope == "game":
             if in_match:
                 self.match_registered = self.match_key.register(draft_chat.KEY)
+                self.opponent_registered = self.opponent_key.register(draft_chat.OPPONENT_KEY)
                 self.match_coach_registered = self.match_coach_key.register(draft_chat.COACH_KEY)
                 self.view.shortcut_conflicts = [key for key, ok in (
-                    (draft_chat.KEY, self.match_registered), (draft_chat.COACH_KEY, self.match_coach_registered))
+                    (draft_chat.KEY, self.match_registered), (draft_chat.OPPONENT_KEY, self.opponent_registered),
+                    (draft_chat.COACH_KEY, self.match_coach_registered))
                     if not ok]
                 if not self.match_registered:
                     self.report_status.record("hotkey_conflict")
@@ -645,10 +653,11 @@ class Controller(QObject):
         if not self.game_foreground():
             self.sync_shortcuts(False)
             return
-        if self.match_registered or self.match_coach_registered:
+        if self.match_registered or self.match_coach_registered or self.opponent_registered:
             enter = 0x0D not in self.report_held_keys() and HotkeyFilter._down(0x0D)
             self.chat_guard.poll(self.state.game_id, enter, HotkeyFilter._down(0x1B))
             self.match_key.poll_guide()
+            self.opponent_key.poll_guide()
             self.match_coach_key.poll_guide()
         if self.draft_intent and (self.chat_guard.editing or HotkeyFilter._down(0x1B)):
             self.draft_intent = None
@@ -742,8 +751,9 @@ class Controller(QObject):
             self.draft_coach_cooldown = 0.
         if not match_chat.playing(state):
             self.match_cooldown = 0.
+            self.opponent_cooldown = 0.
             self.match_coach_cooldown = 0.
-        if self.match_request and not match_chat.same_game(self.match_request.state, state):
+        if self.match_request and not self.match_request.matches(state):
             self.report_status.record("roster_changed", flush=False)
             self.cancel_report_input()
             self.match_request = self.countdown = None
@@ -765,14 +775,22 @@ class Controller(QObject):
     def match_active(self, request):
         with self.state_lock:
             now = time.monotonic()
-            registered = self.match_coach_registered if request.coach else self.match_registered
+            registered = (self.opponent_registered if request.opponent else
+                          self.match_coach_registered if request.coach else self.match_registered)
             return (self.match_request is request and registered and not self.stop.is_set()
                     and now < request.deadline and now - self.observed_at <= 2.5
-                    and match_chat.same_game(request.state, self.observed_state or self.state)
+                    and request.matches(self.observed_state or self.state)
                     and win.foreground_window() == request.target[0])
 
-    def send_match_report(self, *, automatic=False, coach=False):
-        registered = self.match_coach_registered if coach else self.match_registered
+    def send_match_report(self, *, automatic=False, coach=False, opponent=False):
+        if opponent:
+            if automatic or coach:
+                return
+            registered, cooldown = self.opponent_registered, self.opponent_cooldown
+        elif coach:
+            registered, cooldown = self.match_coach_registered, self.match_coach_cooldown
+        else:
+            registered, cooldown = self.match_registered, self.match_cooldown
         if (not registered or (coach and automatic) or self.offline or not self.view.options["report_enabled"]
                 or self.match_request is not None or self.stop.is_set() or not self.game_foreground()):
             return
@@ -782,17 +800,22 @@ class Controller(QObject):
             if not intent or not intent.may_submit(self.state, time.monotonic()):
                 return
             limit = intent.limit
-        if not coach:
+        if not coach and not opponent:
             self.draft_intent = None  # A cancelled or rejected submission is final.
         self.report_status.record("automatic" if automatic else "manual",
-                                  seats=len(self.state.match_seats), flush=False)
+                                  seats=len(self.state.opponent_seats if opponent else self.state.match_seats),
+                                  flush=False)
         if self.restore_job is not None:
             self.report_status.record("restore_pending")
             self.match_feedback("正在恢复剪贴板，请稍后重试")
             return
-        if time.monotonic() < (self.match_coach_cooldown if coach else self.match_cooldown):
+        if time.monotonic() < cooldown:
             self.report_status.record("cooldown")
             self.match_feedback("刚尝试过发送，10 秒内不会重复操作")
+            return
+        if opponent and not match_chat.opponents_ready(self.state):
+            self.report_status.record("roster_unavailable")
+            self.match_feedback(match_chat.NO_OPPONENTS)
             return
         if not match_chat.ready(self.state):
             self.report_status.record("roster_unavailable")
@@ -811,18 +834,23 @@ class Controller(QObject):
             self.report_status.record("busy")
             self.match_feedback("请关闭聊天框、商店和选卡界面，回到游戏主画面再试")
             return
-        req = match_chat.Request(replace(self.state), target, time.monotonic()+12, limit, automatic, coach)
+        req = match_chat.Request(replace(self.state), target, time.monotonic()+12, limit,
+                                 automatic=automatic, coach=coach, opponent=opponent)
         with self.state_lock:
             client = self.report_client
             self.match_request = req
         self.report_status.record("query")
         self.match_feedback("选人未发出，正在准备开局补发 · Esc 取消" if automatic else
+                            "正在核对对方排名，将发至所有人频道 · Esc 取消" if opponent else
                             "正在核对双方阵容，请勿打字或复制 · Esc 取消" if coach else
                             "正在核对己方战绩，请勿打字或复制 · Esc 取消", 12000)
 
         def work():
             try:
-                if coach:
+                if opponent:
+                    result = match_chat.prepare_opponents(req.state, self.store, req.limit, client,
+                                                          lambda: self.match_active(req))
+                elif coach:
                     result = match_chat.prepare_coach(req.state, self.store, lambda: self.match_active(req))
                 else:
                     result = match_chat.prepare(req.state, self.store, req.limit, client,
@@ -889,6 +917,7 @@ class Controller(QObject):
         if not result.text:
             self.match_request = None
             code = {match_chat.NO_TEAM: "live_mismatch", match_chat.NO_STATS: "no_history",
+                    match_chat.NO_OPPONENTS: "live_mismatch", match_chat.NO_OPPONENT_STATS: "no_history",
                     match_chat.STALE: "expired"}.get(result.status, "query_failed")
             self.report_status.record(code)
             self.match_feedback(result.status)
@@ -909,7 +938,8 @@ class Controller(QObject):
             self.report_status.record("invalid_format")
             self.match_feedback("简报格式异常，本次未输入")
             return
-        action = "正在发送 1 条阵容建议" if req.coach else f"正在逐行发送{len(req.state.match_seats)} 人简报"
+        action = ("正在向所有人发送 5 行对方排名" if req.opponent else
+                  "正在发送 1 条阵容建议" if req.coach else f"正在逐行发送{len(req.state.match_seats)} 人简报")
         self.match_feedback(f"{action}，请勿打字或复制 · Esc 取消",
                             int((match_chat.INPUT_TIMEOUT + .5) * 1000))
         self.step_report_input()
@@ -929,7 +959,7 @@ class Controller(QObject):
             step = job.advance()
         except Exception:
             job.cancel()
-            step = match_chat.Outcome("无法确认键盘输入，请查看队聊。不会自动重发", True, "input_error")
+            step = match_chat.Outcome("无法确认键盘输入，请查看聊天框。不会自动重发", True, "input_error")
         if type(step) is int:
             if not self.report_held_keys():
                 self.report_status.record(stage, flush=False)
@@ -946,7 +976,9 @@ class Controller(QObject):
         self.match_feedback(step.message)
 
     def start_match_cooldown(self):
-        if self.match_request and self.match_request.coach:
+        if self.match_request and self.match_request.opponent:
+            self.opponent_cooldown = time.monotonic() + 10
+        elif self.match_request and self.match_request.coach:
             self.match_coach_cooldown = time.monotonic() + 10
         else:
             self.match_cooldown = time.monotonic() + 10

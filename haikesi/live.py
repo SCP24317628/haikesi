@@ -131,6 +131,8 @@ def _team_context(result, players, local, heroes, store):
         if not hid:
             if side == team:
                 result["unresolved_team"] = True
+            else:
+                result["unresolved_opponents"] = True
             continue
         roster, inventory = sides[side]
         result.setdefault(roster, []).append(hid)

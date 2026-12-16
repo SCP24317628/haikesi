@@ -1,0 +1,240 @@
+"""Offline F7 from both gameflow sides to the fake all-chat receiver."""
+from dataclasses import replace
+
+import pytest
+
+from haikesi import game, live, match_chat, report_clipboard
+from haikesi.draft_stats import Stats
+from haikesi.report_lines import opponent_lines, valid_opponent_lines
+from test_draft_chat import scenario
+from test_f6_roundtrip import match
+from test_match_seats import lobby
+from test_report_clipboard import OWNER, COMMAND, SECRET, TEXT, sim, wide
+from test_report_hotkey import keys, deliver
+
+F7 = 0x76
+HEROES = ("164", "555", "83", "122", "72")
+EXPECTED = ["千里马 派克", "上等马 德莱厄斯", "中等马 卡蜜尔", "下等马 斯卡纳", "纯牛马 约里克"]
+
+
+@pytest.mark.parametrize("swap", [False, True])
+@pytest.mark.parametrize("use_selections", [False, True])
+def test_poll_only_binds_visible_other_team_during_play(lobby, swap, use_selections):
+    data, client = lobby.data, lobby.client
+    other = data["teamOne"]
+    if swap:
+        data["teamOne"], data["teamTwo"] = data["teamTwo"], other
+    if use_selections:
+        data["playerChampionSelections"] = [
+            dict(puuid=r["puuid"], championId=r.pop("championId")) for r in reversed(other)]
+    for phase in ("ChampSelect", "GameStart", "Reconnect", "InProgress"):
+        lobby.phase = phase
+        state = client.poll()
+        if phase != "InProgress":
+            assert not state.opponent_seats
+            assert not list(client.opponent_history(game.DraftSeat(0, "25", "fake-5", "105"), lambda: True))
+    assert "fake-" not in repr(state)
+    assert [s.hero for s in state.opponent_seats] == ["25", "26", "27", "28", "29"]
+    first = state.opponent_seats[0]
+    assert not list(client.draft_history(first, lambda: True))
+    assert not list(client.opponent_history(state.match_seats[0], lambda: True))
+    assert not list(client.opponent_history(first, lambda: False))
+    client._read.assert_not_called()
+    assert list(client.opponent_history(first, lambda: True))[0][0] == "fake-5"
+    other[1]["isAnonymous"] = True
+    assert not client.poll().opponent_seats
+    assert not list(client.opponent_history(first, lambda: True))
+    assert client._read.call_count == 1
+
+
+@pytest.mark.parametrize("problem", ["hidden", "missing", "duplicate", "conflict", "bot", "spectator", "masked"])
+def test_incomplete_opponents_do_not_break_allied_report(lobby, problem):
+    data = lobby.data
+    row = data["teamOne"][0]
+    if problem == "hidden":
+        data["playerChampionSelections"] = [dict(row)]
+        row["nameVisibilityType"] = "HIDDEN"
+    elif problem == "missing":
+        data["teamOne"].pop()
+    elif problem == "duplicate":
+        row["championId"] = 26
+    elif problem == "conflict":
+        data["playerChampionSelections"] = [dict(row, championId=99)]
+    elif problem == "bot":
+        row["isBot"] = True
+    elif problem == "masked":
+        row.update(puuid="", summonerId=0, obfuscatedPuuid="masked")
+    else:
+        data["isSpectating"] = True
+    state = lobby.client.poll()
+    assert match_chat.ready(state) and not state.opponent_seats
+    lobby.client._read.assert_not_called()
+
+
+def test_order_reuses_score_then_existing_win_rate_and_kda_rules():
+    rows = [Stats(50, 30, 3, score) for score in (2300, 4000, 1900, 2800, 2100)]
+    text = opponent_lines(HEROES, rows, 50)
+    assert text == "\n".join(EXPECTED) and valid_opponent_lines(text, HEROES)
+    rows[0] = Stats(50, 29, 10)
+    rows[2] = Stats(50, 31, 1)
+    rows[4] = Stats(50, 30, 4)
+    assert opponent_lines(HEROES, rows, 50).splitlines() == [
+        "千里马 约里克", "上等马 斯卡纳", "中等马 派克", "下等马 德莱厄斯", "纯牛马 卡蜜尔"]
+    with pytest.raises(ValueError):
+        opponent_lines(HEROES, [None, *rows[1:]], 50)
+
+
+@pytest.fixture()
+def opposing(match, monkeypatch):
+    m = match
+    assert not m.c.opponent_key.registered
+    assert not deliver(m.c.opponent_key, m.keys.ms, vk=F7)
+    assert not m.work and not m.room.posts
+    # These five fake histories have equal win rates and distinct KDA.
+    seats = tuple(game.DraftSeat(i, h, f"user-{n}", str(500+n))
+                  for i, (h, n) in enumerate(zip(HEROES, [7, 5, 9, 6, 8], strict=True)))
+    m.state = replace(m.state, opponent_seats=seats)
+    m.client._last = m.state
+    snapshot = live._snapshot()
+    snapshot["allPlayers"].extend(
+        dict(summonerName=f"other{i}", championId=h, team="CHAOS")
+        for i, h in enumerate(reversed(HEROES)))
+    monkeypatch.setattr(live, "_snapshot", lambda: snapshot)
+    m.enter()
+    assert m.c.opponent_key.registered
+    yield m
+    assert not m.room.posts
+
+
+def press(m):
+    m.advance(251)
+    ts = m.keys.ms
+    m.keys.down.add(F7)
+    assert deliver(m.c.opponent_key, ts, vk=F7)
+    m.c.poll_guide_keys()
+    m.advance(350)
+    m.c.poll_guide_keys()
+    m.keys.down.remove(F7)
+    m.c.poll_guide_keys()
+    assert deliver(m.c.opponent_key, ts, vk=F7)
+
+
+@pytest.mark.parametrize("paste", [True, False])
+@pytest.mark.parametrize("limit", [20, 50, 100])
+def test_one_manual_press_emits_five_separate_all_lines(opposing, paste, limit):
+    m, c = opposing, opposing.c
+    if not paste:
+        m.chat.clipboard.replace({TEXT: wide(SECRET), 2: b"image"})
+    c.view.options["report_games"] = limit
+    c.send_match_report(automatic=True, opponent=True)
+    c.send_match_report(coach=True, opponent=True)
+    assert not m.work
+    press(m)
+    assert c.match_request.opponent and not c.match_request.automatic
+    assert not c.draft_intent and not c.countdown
+    m.run("match-report")
+    paths = [p for p in m.room.requests if "/matches?" in p]
+    assert len(paths) == 5*((limit+19)//20)
+    assert {p.split("/matches?")[0].split("/")[-1] for p in paths} == {f"user-{i}" for i in range(5, 10)}
+    for _ in range(36):
+        if not c.input_job:
+            break
+        m.step()
+    m.advance(600)
+    c.tick()
+    assert m.chat.messages == ["/all " + row for row in EXPECTED]
+    assert not m.chat.edit and not m.keys.down and not c.restore_job
+    assert m.chat.pastes == (5 if paste else 0)
+    assert m.chat.clipboard.content() == wide(SECRET)
+    if not paste:
+        assert not m.chat.clipboard.writes and m.chat.clipboard.content(2) == b"image"
+    press(m)
+    assert not m.work and not c.match_request and not c.draft_intent
+    assert not c.match_cooldown and not c.match_coach_cooldown
+
+
+@pytest.mark.parametrize("issue", ["hidden", "stale", "bad-name", "other-game", "disabled", "tab", "conflict",
+                                  "unresolved", "partial", "game-end", "changed-live", "focus", "typing"])
+def test_never_publish_incomplete_or_unverified_ranking(opposing, monkeypatch, issue):
+    m, c = opposing, opposing.c
+    snap = live._snapshot()
+    if issue == "hidden":
+        m.room.private.add(8)
+    elif issue == "bad-name":
+        snap["allPlayers"][-1]["championId"] = "99"
+    elif issue == "partial":
+        snap["allPlayers"].pop()
+    elif issue == "unresolved":
+        snap["allPlayers"].append(dict(team="CHAOS"))
+    elif issue == "game-end":
+        snap["events"] = {"Events": [{"EventName": "GameEnd", "Result": "Win"}]}
+    elif issue == "changed-live":
+        m.room.on_read = lambda path: snap["allPlayers"][-1].update(championId="99")
+    elif issue == "tab":
+        m.keys.down.add(9)
+    elif issue == "typing":
+        c.chat_guard.editing = True
+    elif issue == "conflict":
+        m.keys.user.RegisterHotKey.side_effect = lambda _h, _i, _m, vk: vk != F7
+        c.apply_settings()
+        assert not c.opponent_key.registered and c.match_key.registered and c.match_coach_key.registered
+        assert not deliver(c.opponent_key, m.keys.ms, vk=F7)
+        c.opponent_key.callback()
+        assert not m.work
+        return
+    press(m)
+    if issue == "stale":
+        c.observed_state = replace(m.state, opponent_seats=m.state.opponent_seats[::-1])
+    elif issue == "other-game":
+        c.observed_state = replace(m.state, game_id="999")
+    elif issue == "focus":
+        monkeypatch.setattr(match_chat.win, "foreground_window", lambda: 900)
+    elif issue == "disabled":
+        c.view.options["report_enabled"] = False
+        c.apply_settings()
+    if m.work:
+        m.run("match-report")
+    assert not c.input_job and not c.match_request and not m.chat.messages and m.chat.edit is None
+    if issue not in ("hidden", "changed-live"):
+        assert not any("/matches?" in p for p in m.room.requests)
+
+
+def test_stop_midway_on_escape(opposing):
+    m = opposing
+    press(m)
+    m.run("match-report")
+    for _ in range(5):
+        m.step()
+    m.keys.down.add(0x1B)
+    m.c.poll_guide_keys()
+    m.keys.down.clear()
+    m.advance(12000)
+    m.c.tick()
+    assert m.chat.messages == ["/all " + EXPECTED[0]]
+    assert not m.c.input_job and not m.work and not m.c.draft_intent
+
+
+def test_channel_and_roster_cannot_be_overridden(opposing):
+    m = opposing
+    text = "\n".join(EXPECTED)
+    req = match_chat.Request(m.state, (123,), 999, 50, opponent=True)
+    for bad in (text + "\n", text.replace("派克", "奥恩"), text.replace("派克", "约里克"),
+                text.replace("派克", "自定义昵称"), text.replace("千里马", "下等马"),
+                text + "/team x", text.replace("派克", "派克 | KDA 3.8"), text.replace("\n", "\r\n")):
+        with pytest.raises(ValueError):
+            match_chat.submit(req, bad, lambda: True, OWNER)
+    for bad in (replace(req, opponent=False), replace(req, coach=True), replace(req, automatic=True),
+                replace(req, state=replace(m.state, phase="GameStart"))):
+        with pytest.raises(ValueError):
+            match_chat.submit(bad, text, lambda: True, OWNER)
+    assert not m.chat.messages
+
+
+def test_clipboard_never_switches_channels(sim):
+    sim.replace({TEXT: wide(SECRET)})
+    first = "/all " + EXPECTED[0]
+    for command, other in ((first, COMMAND), (COMMAND, first)):
+        lease = report_clipboard.open_report(OWNER, command)
+        assert lease.current() and not lease.replace(other)
+        assert sim.content() == wide(command)
+        assert lease.restore() and sim.content() == wide(SECRET)

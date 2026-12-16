@@ -27,7 +27,7 @@ from .stats_page import StatsPage
 from .rankings import AugmentLeaderboard, TopAugments
 from .recommendation import hero_matches, match_label
 from .runtime import percent, data_date
-from .draft_chat import KEY as REPORT_KEY, COACH_KEY, SAMPLES
+from .draft_chat import KEY as REPORT_KEY, COACH_KEY, OPPONENT_KEY, SAMPLES
 
 TIER_COLORS = {"S": "#ff7078", "A": "#f6c35d", "B": "#68df9c", "C": "#c3cedd", "D": "#9ba9bb"}
 DETAIL_TITLE = "英雄优选与加点"
@@ -235,15 +235,15 @@ class SettingsDialog(QDialog):
         report_layout = QVBoxLayout(report)
         report_layout.setContentsMargins(4, 18, 4, 8)
         report_layout.setSpacing(9)
-        enabled = self.controls["report_enabled"] = QCheckBox("启用队聊快捷键 · 发到己方队聊，全队可见")
+        enabled = self.controls["report_enabled"] = QCheckBox("启用聊天快捷键")
         enabled.setChecked(opts["report_enabled"])
         report_layout.addWidget(enabled)
         conflicts = getattr(parent, "shortcut_conflicts", ())
         if conflicts:
             report_layout.addWidget(label("、".join(conflicts) + " 已被占用，当前不可用", "note"))
-        report_layout.addWidget(label(f"{REPORT_KEY}　战绩简报", "status"))
-        report_layout.addWidget(label("每人一行，显示称号、海斗胜率和 KDA。选人按楼层列出，局内按英雄名列出，称号只用文字。"
-                                      "只有选人按过且确认没发出，开局才会提示并在 3 秒后补发一次。", "muted", True))
+        report_layout.addWidget(label(f"{REPORT_KEY}　战绩简报 · 己方队聊", "status"))
+        report_layout.addWidget(label("选人按楼层、局内按英雄名，每人一行，显示称号、海斗胜率和 KDA。局内称号只用文字。\n"
+                                      "选人按过且确认发送失败，开局提示 3 秒后补发一次。", "muted", True))
         samples = QHBoxLayout()
         samples.addWidget(label("个人战绩统计范围"))
         self.report_games = QComboBox()
@@ -256,14 +256,14 @@ class SettingsDialog(QDialog):
         samples.addWidget(self.report_games)
         samples.addStretch()
         report_layout.addLayout(samples)
-        report_layout.addWidget(label("按海斗综合分排位，分数不全时先比胜率，再比 KDA。少于两人有战绩时不分档。"
-                                      "统计仅含官方海克斯匹配。", "muted", True))
-        report_layout.addWidget(label(f"{COACH_KEY}　阵容教练", "status"))
-        report_layout.addWidget(label("每按一次发一条到己方队聊。选人时建议补位和备选英雄，局内提示技能配合、进场时机和应对方法。"
-                                      "根据阵容给出建议，不查询个人战绩。", "muted", True))
+        report_layout.addWidget(label("按海斗综合分排名，分数不全时先比胜率，再比 KDA。少于两人有战绩时不分档。", "muted", True))
+        report_layout.addWidget(label(f"{OPPONENT_KEY}　对方排名 · 所有人频道 /all", "status"))
+        report_layout.addWidget(label("仅限局内手动发送。按一次从高到低发五行，每行只有称号和英雄名。对方战绩不全时不发。", "muted", True))
+        report_layout.addWidget(label(f"{COACH_KEY}　阵容教练 · 己方队聊", "status"))
+        report_layout.addWidget(label("每按一次发一条。选人时建议补位和备选英雄，局内提示技能配合、进场时机和应对方法。", "muted", True))
         report_layout.addWidget(label("局内请先关闭聊天框，保持游戏在前台", "status"))
-        report_layout.addWidget(label("战绩约 6 秒，教练约 1 秒。期间可能临时使用剪贴板，请勿打字或复制。"
-                                      "按 Esc 停止输入，已发消息无法撤回。", "muted", True))
+        report_layout.addWidget(label("五行约 6 秒，教练约 1 秒。临时使用剪贴板，请勿打字或复制。"
+                                      "按 Esc 停止，已发消息无法撤回。", "muted", True))
         report_layout.addStretch()
         actions = QHBoxLayout()
         actions.addStretch()
@@ -955,7 +955,7 @@ class HotkeyFilter(QAbstractNativeEventFilter):
         self._armed_at = None
         self._tab_held = False
         self.binding = binding
-        self.vk = {REPORT_KEY: 0x75, COACH_KEY: 0x77}[binding]
+        self.vk = {REPORT_KEY: 0x75, OPPONENT_KEY: 0x76, COACH_KEY: 0x77}[binding]
         self.held = False
         self.last_press = float("-inf")
 

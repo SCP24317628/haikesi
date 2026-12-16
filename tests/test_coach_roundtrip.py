@@ -81,7 +81,7 @@ def test_f8_draft_then_in_game_only_on_a_second_physical_press(coach, paste):
         m.chat.clipboard.replace({TEXT: wide(SECRET), 2: b"image"})
     draft_advice(m, native_first=paste)
     m.enter()
-    assert {call.args[-1] for call in m.keys.user.RegisterHotKey.call_args_list} == {F6, F8}
+    assert {call.args[-1] for call in m.keys.user.RegisterHotKey.call_args_list} == {F6, 0x76, F8}
     assert not c.draft_coach_key.registered and c.match_coach_key.registered
     assert not deliver(c.match_coach_key, m.keys.ms, vk=F8, ident=c.draft_coach_key.ident)
     assert not deliver(c.match_key, m.keys.ms, vk=F8)

@@ -186,6 +186,7 @@ class GameState:
     custom_game: bool = False
     draft_issue: str = ""
     draft_flow_id: str = field(default="", repr=False)
+    opponent_seats: tuple[DraftSeat, ...] = field(default=(), repr=False)
 
 
 def report_size_ok(state: GameState, count: int) -> bool:
@@ -305,6 +306,38 @@ def _match_roster(data, state, previous):
     state.hero_id = local_hero
     state.team_ids = [s.hero for s in result]
     return tuple(result)
+
+
+def _opponent_roster(data, state):
+    """Use only the other side of this live, locally identified gameflow roster."""
+    if not state.match_seats or state.phase != "InProgress" or data.get("isSpectating"):
+        return ()
+    mine = next((s for s in state.match_seats if s.hero == state.hero_id), None)
+    teams = [data.get(key) for key in ("teamOne", "teamTwo")]
+    if not mine or not all(isinstance(t, list) and all(isinstance(r, dict) for r in t)
+                           and report_size_ok(state, len(t)) for t in teams):
+        return ()
+    other = [t for t in teams if not any(_same_player(_match_seat(r), mine) for r in t)]
+    if len(other) != 1 or len(other[0]) != 5:
+        return ()
+    selections = data.get("playerChampionSelections") or []
+    if not isinstance(selections, list) or not all(isinstance(r, dict) for r in selections):
+        return ()
+    choices = [_match_seat(r) for r in selections]
+    seats = []
+    for i, row in enumerate(other[0]):
+        seat = _match_seat(row, i)
+        if not (seat.puuid or seat.summoner_id) or row.get("isBot") or row.get("bot"):
+            return ()
+        matched = [p for p in choices if _same_player(p, seat)]
+        if len(matched) > 1 or (matched and _conflict(seat, matched[0])):
+            return ()
+        if not seat.hero and matched:
+            seat = replace(seat, hero=matched[0].hero)
+        if not seat.hero or any(s.hero == seat.hero or _same_player(s, seat) for s in seats):
+            return ()
+        seats.append(seat)
+    return tuple(seats)
 
 
 def _live_hero(heroes: dict) -> str | None:
@@ -787,7 +820,14 @@ class GameClient:
             raise _LCUError("本地客户端连接失败") from None
 
     def draft_history(self, seat: DraftSeat, active):
-        """Read up to five 20-game pages. No lookup of masked players or other teams."""
+        """Draft and allied reports can only read our own team."""
+        yield from self._report_history(seat, active, opponent=False)
+
+    def opponent_history(self, seat: DraftSeat, active):
+        """A separate, live-only path for the manual opponent ranking."""
+        yield from self._report_history(seat, active, opponent=True)
+
+    def _report_history(self, seat: DraftSeat, active, *, opponent: bool):
         initial = self._last
 
         def permitted():
@@ -798,12 +838,19 @@ class GameClient:
                     != (initial.game_root, initial.game_id, initial.queue_id, initial.phase, initial.custom_game)):
                 return False
             if state.phase == "ChampSelect":
-                return (bool(state.draft_room) and state.draft_room == initial.draft_room
+                return (not opponent and bool(state.draft_room) and state.draft_room == initial.draft_room
                         and state.draft_seats == initial.draft_seats
                         and report_size_ok(state, len(state.draft_seats)) and seat in state.draft_seats)
-            return (state.phase == "InProgress" and state.in_game
+            if not (state.phase == "InProgress" and state.in_game
                     and state.match_seats == initial.match_seats
-                    and report_size_ok(state, len(state.match_seats)) and seat in state.match_seats)
+                    and report_size_ok(state, len(state.match_seats))):
+                return False
+            if not opponent:
+                return seat in state.match_seats
+            return (state.opponent_seats == initial.opponent_seats
+                    and len(state.opponent_seats) == 5
+                    and seat in state.opponent_seats
+                    and not any(_same_player(ally, seat) for ally in state.match_seats))
 
         if not permitted() or not active() or not (seat.puuid or seat.summoner_id):
             return
@@ -815,7 +862,8 @@ class GameClient:
             history.trust_env = False
             if not account and seat.summoner_id:
                 profile = self._read("/lol-summoner/v1/summoners/" + seat.summoner_id, session=history)
-                if not isinstance(profile, dict) or str(profile.get("summonerId")) != seat.summoner_id:
+                if (not isinstance(profile, dict) or str(profile.get("summonerId")) != seat.summoner_id
+                        or (opponent and not _match_visible(profile))):
                     return
                 account = profile.get("puuid")
             if not _valid_account(account):
@@ -1042,8 +1090,8 @@ class GameClient:
         self._connection = None
         self._profile_scope = None
         previous = self._last
-        if previous.match_seats:
-            self._last = replace(previous, match_seats=())
+        if previous.match_seats or previous.opponent_seats:
+            self._last = replace(previous, match_seats=(), opponent_seats=())
         # A lost LCU connection is not evidence that the match has ended.
         if previous.in_game:
             running = _game_process_running()
@@ -1212,6 +1260,8 @@ class GameClient:
                 result.match_seats = _match_roster(game_data, result, self._last)
                 if not result.match_seats:
                     result.match_seats = self._profile_roster(session, game_data, result)
+                if not session.get("isSpectating"):
+                    result.opponent_seats = _opponent_roster(game_data, result)
             self._last = result
             self._game_missing_since = None
             return result

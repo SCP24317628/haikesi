@@ -118,6 +118,7 @@ def test_visible_gear_stays_with_recognized_champion_in_team_order(snapshot):
         "gold": 875.5, "items": ["1038", "1042", "1042"], "level": 18, "game_time": 630,
         "allies": ["1", "22"], "ally_items": [["1058", "1058"], []],
         "enemies": ["50", "22", "12"], "enemy_items": [[], ["3031", "1042"], []],
+        "unresolved_opponents": True,  # Unknown champion 999999 must block a public ranking.
         "augments": [], "result": "win",
     }
 

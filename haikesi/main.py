@@ -408,6 +408,13 @@ def diagnostics(report_path: Path | None, screenshot_path: Path | None, verify_f
                 report["checks"]["match_report"] = {"key": "F6", "synthetic": True, "seats": 5,
                                                     "lines": len(line.splitlines()), "sent": False,
                                                     "champion_names": True}
+                from .report_lines import opponent_lines, valid_opponent_lines
+                ranked = opponent_lines(team, rows, 50)
+                if (not valid_opponent_lines(ranked, team) or ranked.splitlines() != [
+                        f"{grade} {store.heroes()[team[index]]['name']}" for grade, index in (
+                            ("千里马", 0), ("上等马", 2), ("中等马", 1), ("下等马", 3), ("纯牛马", 4))]):
+                    raise ValueError("对方排名离线排版异常")
+                report["checks"]["opponent_report"] = {"synthetic": True, "lines": 5, "sent": False}
                 draft_hint = format_coach(team, store, draft=True, bench=["54"])
                 fight_hint = format_coach(team, store, enemies=["11", "238", "67", "103", "40"])
                 if (not valid_coach_lines(draft_hint, draft=True) or "墨菲特" not in draft_hint

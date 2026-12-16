@@ -1,6 +1,6 @@
 # 第三方组件、模型与数据来源
 
-适用于海克斯助手 · 纯净版 4.0（Windows x64）。精确安装版本、依赖关系、许可原文路径与 SHA-256 见 [licenses/inventory.json](licenses/inventory.json)。该清单包含构建和测试环境中的包，不能据此认定每个包都已被 PyInstaller 装入运行包。以构建产物清单为准。
+适用于海克斯助手 · 纯净版 4.1（Windows x64）。精确安装版本、依赖关系、许可原文路径与 SHA-256 见 [licenses/inventory.json](licenses/inventory.json)。该清单包含构建和测试环境中的包，不能据此认定每个包都已被 PyInstaller 装入运行包。以构建产物清单为准。
 
 个人战绩统计中的海斗分计算参考 [WJZ-P/sona 的公开设计](https://github.com/WJZ-P/sona/tree/f820bd0bc17c279da14bedbd57c620f321a1715f)，上游项目采用 [AGPL-3.0](https://github.com/WJZ-P/sona/blob/f820bd0bc17c279da14bedbd57c620f321a1715f/LICENSE)。本助手使用 Python 独立实现，基于本机客户端可见的游戏记录统计。历史范围和可用数据不同，计算结果可能与 Sona 不同。
 

@@ -14,6 +14,7 @@ from .report_lines import format_lines
 from .runtime import percent
 
 KEY = "F6"
+OPPONENT_KEY = "F7"
 COACH_KEY = "F8"
 HISTORY_QUEUE = 2400  # Official ARAM: Mayhem matchmaking, even in a custom room.
 SAMPLES = (20, 50, 100)
@@ -102,12 +103,13 @@ def chat_line(state, rows, store, limit):
     return body
 
 
-def _one_history(client, seat, queue_id, limit, active):
+def _one_history(client, seat, queue_id, limit, active, *, opponent=False):
     if not (seat.puuid or seat.summoner_id):
         return None
     games = []
     try:
-        for account, page in client.draft_history(seat, active):
+        history = client.opponent_history if opponent else client.draft_history
+        for account, page in history(seat, active):
             games.extend(g for g in page if isinstance(g, dict) and not g.get("isCustomGame")
                          and str(g.get("gameType", "")).upper() not in ("CUSTOM", "CUSTOM_GAME"))
             if len(games) >= limit:

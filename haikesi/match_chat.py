@@ -1,4 +1,4 @@
-"""One in-game team report. Check the game before each input and never resend."""
+"""One in-game report. Check the game before each input and never resend."""
 from __future__ import annotations
 
 import concurrent.futures
@@ -15,12 +15,14 @@ from .game import GameState, HEX_QUEUES, report_size_ok
 from .live import LiveReader
 from .match_report import format_match_report
 from .report_clipboard import open_report
-from .report_lines import valid_match_lines
+from .report_lines import opponent_lines, valid_match_lines, valid_opponent_lines
 from .vision import window as win
 
 STALE = "本局队伍或窗口发生变化，已取消简报"
 NO_TEAM = "暂时无法核实本局己方阵容，未发送"
 NO_STATS = "本局队友的近期战绩暂缺，未发送"
+NO_OPPONENTS = "暂时无法核实对方阵容，未发送"
+NO_OPPONENT_STATS = "对方战绩不全，未发送排名"
 INPUT_TIMEOUT = 9.0
 
 
@@ -32,6 +34,11 @@ class Request:
     limit: int
     automatic: bool = False
     coach: bool = False
+    opponent: bool = False
+
+    def matches(self, current):
+        return same_game(self.state, current) and (
+            not self.opponent or self.state.opponent_seats == current.opponent_seats)
 
 
 def playing(state):
@@ -60,6 +67,47 @@ def _verified_team(state, live):
     members = [state.hero_id, *live["allies"]]
     return (not live.get("result") and len(members) == len(state.match_seats)
             and set(members) == {seat.hero for seat in state.match_seats})
+
+
+def opponents_ready(state):
+    seats = state.opponent_seats
+    if not (ready(state) and isinstance(state.game_id, str) and state.game_id.isascii()
+            and state.game_id.isdecimal() and len(seats) == 5
+            and len({s.cell for s in seats}) == len(seats)
+            and len({s.hero for s in seats}) == len(seats)
+            and all(s.hero and (s.puuid or s.summoner_id) for s in seats)):
+        return False
+    for key in ("puuid", "summoner_id"):
+        values = [getattr(s, key) for s in (*state.match_seats, *seats) if getattr(s, key)]
+        if len(values) != len(set(values)):
+            return False
+    return True
+
+
+def prepare_opponents(state, store, limit, client, active):
+    """Check both sides before and after reading the other team's visible records."""
+    if not opponents_ready(state) or client is None or limit not in SAMPLES or not active():
+        return Result(NO_OPPONENTS)
+    heroes = [s.hero for s in state.opponent_seats]
+    reader = LiveReader(store)
+
+    def verified():
+        current = reader.read(state.hero_id)
+        other = current.get("enemies")
+        return (_verified_team(state, current) and not current.get("unresolved_opponents")
+                and isinstance(other, list) and len(other) == len(heroes) and set(other) == set(heroes))
+
+    if not verified() or not active():
+        return Result(NO_OPPONENTS)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=5, thread_name_prefix="match-history") as pool:
+        jobs = [pool.submit(_one_history, client, seat, HISTORY_QUEUE, limit, active, opponent=True)
+                for seat in state.opponent_seats]
+        rows = [job.result() for job in jobs]
+    if not active() or not verified() or not active():
+        return Result(STALE)
+    if not all(rows):
+        return Result(NO_OPPONENT_STATS)
+    return Result("", opponent_lines(heroes, rows, limit), valid_count=len(rows))
 
 
 def prepare_coach(state, store, active):
@@ -239,10 +287,17 @@ class Outcome:
 class Submission:
     """UI-thread steps. Each delay starts after the previous step has actually run."""
     def __init__(self, request, text, active, owner):
-        if request.coach and request.automatic:
-            raise ValueError("教练简报只能手动发送")
-        self.commands = team_commands(text, custom=request.state.custom_game,
-                                      count=len(request.state.match_seats), coach=request.coach)
+        if type(request.opponent) is not bool or (request.coach and request.automatic):
+            raise ValueError("简报发送方式异常")
+        if request.opponent:
+            if (request.automatic is not False or request.coach is not False
+                    or not opponents_ready(request.state) or not valid_opponent_lines(
+                        text, [s.hero for s in request.state.opponent_seats])):
+                raise ValueError("对方排名仅限局内手动发送")
+            self.commands = tuple("/all " + line for line in text.split("\n"))
+        else:
+            self.commands = team_commands(text, custom=request.state.custom_game,
+                                          count=len(request.state.match_seats), coach=request.coach)
         self.index = 0
         self.request, self.active, self.owner = request, active, owner
         self.lease = None
@@ -292,7 +347,7 @@ class Submission:
         try:
             return self._step()
         except Exception:
-            self._end("无法确认键盘输入，请查看队聊。不会自动重发", "input_error")
+            self._end("无法确认键盘输入，请查看聊天框。不会自动重发", "input_error")
             raise
 
     def _step(self):
@@ -365,6 +420,8 @@ class Submission:
             self.stage = "open"
             return _LINE_GAP_MS
         path = "paste" if self.lease else "keyboard"
+        if self.request.opponent:
+            return self._end("已尝试输入 5 行对方排名，请在所有人频道确认", path + "_attempted")
         content = "1 条阵容建议" if self.request.coach else f"{self.index} 行简报"
         return self._end(f"已尝试输入 {content}，请在己方队聊确认", path + "_attempted")
 

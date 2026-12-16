@@ -147,7 +147,7 @@ def offer():
 
 def test_no_capture_shortcut_or_feedback_images(control):
     c = control
-    assert c.shortcuts == (c.report_key, c.match_key, c.draft_coach_key, c.match_coach_key)
+    assert c.shortcuts == (c.report_key, c.match_key, c.opponent_key, c.draft_coach_key, c.match_coach_key)
     assert not hasattr(c, "feedback_key") and not hasattr(c, "save_feedback")
     assert not hasattr(c.vision, "request_feedback")
     assert not (c.directory / "feedback").exists()

@@ -1,4 +1,4 @@
-"""One conditional Windows clipboard lease for a single kind of team report.
+"""One conditional Windows clipboard lease for a single channel and report type.
 
 Call current() immediately before paste and restore() on every exit path.
 The previous plain text stays in movable memory, never in a Python string.
@@ -11,7 +11,7 @@ from ctypes import wintypes
 import os
 import sys
 
-from .report_lines import valid_match_line
+from .report_lines import valid_match_line, valid_opponent_line
 
 
 _UNICODE = 13
@@ -167,8 +167,9 @@ class _Lease:
             self._api.user.CloseClipboard()
 
     def replace(self, command: str) -> bool:
-        """Only F6 has subsequent lines. An F8 lease is single-use."""
-        if (self._validator is not valid_match_line or _command_validator(command) is not valid_match_line
+        """A multi-line lease must stay with its original channel and report type."""
+        if (self._validator not in (valid_match_line, valid_opponent_line)
+                or _command_validator(command) is not self._validator
                 or self._recovery_only or self._pending_text
                 or not self._sequence or not self._api.user.OpenClipboard(self._owner)):
             return False
@@ -236,7 +237,11 @@ class _Lease:
 
 def _command_validator(command):
     """Check the body budget separately from the mandatory channel prefix."""
-    if not isinstance(command, str) or not command.startswith("/team "):
+    if not isinstance(command, str):
+        return None
+    if command.startswith("/all "):
+        return valid_opponent_line if valid_opponent_line(command[5:]) else None
+    if not command.startswith("/team "):
         return None
     line = command[6:]
     if (not 1 <= len(line) <= 120 or not line.isprintable() or line.startswith("/")
