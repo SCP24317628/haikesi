@@ -85,6 +85,41 @@ def test_cancel_before_first_input_does_not_lock_hotkey(playing):
     assert len(u.pending) == 1
 
 
+@pytest.mark.parametrize("change", ["tab", "deadline", "roster", "stale"])
+def test_gap_after_first_row_does_not_resume_after_interruption(playing, monkeypatch, change):
+    u, c = playing, playing.c
+    u.job.advance.side_effect = [60, 230, 60, 260, 60, 600]
+    u.job.cancel.return_value = match_chat.Outcome("已停止后续输入", True, "open_cancelled")
+    c.match_key.callback()
+    u.pending.pop()()
+    for delay in (60, 230, 60, 260, 60):
+        assert c.input_timer.isActive() and c.input_timer.interval() == delay
+        c.input_timer.stop()
+        u.clock.return_value += delay / 1000
+        c.input_timer.timeout.emit()
+    assert c.input_timer.isActive() and c.input_timer.interval() == 600
+    assert c.match_request and c.input_job is u.job
+    if change == "tab":
+        monkeypatch.setattr(match_chat, "busy", lambda ignore=(): True)
+        c.poll_guide_keys()
+        monkeypatch.setattr(match_chat, "busy", lambda ignore=(): False)
+    elif change == "deadline":
+        u.clock.return_value = c.match_request.deadline
+        c.observed_at = u.clock()
+        c.tick()
+    elif change == "roster":
+        c.events.game.emit(replace(game(), match_seats=game().match_seats[::-1]))
+    else:
+        u.clock.return_value += 3
+        c.tick()
+    assert c.input_job is None and c.match_request is None and not c.input_timer.isActive()
+    c.input_timer.timeout.emit()
+    c.match_key.callback()
+    assert not u.pending and u.job.advance.call_count == 6
+    u.job.cancel.assert_called_once()
+    u.job.restore.assert_called_once()
+
+
 @pytest.mark.parametrize("changed", [False, True])
 @pytest.mark.parametrize("receipt", ["missing", "unconfirmed", "retained"])
 def test_show_only_matching_draft_detail_and_never_replay_receipt(flow, monkeypatch, changed, receipt):

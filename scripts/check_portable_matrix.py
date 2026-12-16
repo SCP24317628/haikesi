@@ -124,9 +124,11 @@ def launch(root, work, report, case, scale, expected_error=None):
     guide = checks["guide"]
     require(guide["rendered"] and guide["key"] == "Tab" and guide["top"] == 3
             and guide["odds"] == [26.1, 41.9, 32.0] and guide["pairs"] == 3, "tab_guide_failed")
-    require(all(checks[key]["lines"] == 1 and not checks[key]["sent"]
+    require(all(checks[key]["lines"] == 5 and not checks[key]["sent"]
                 for key in ("draft_report", "match_report"))
             and checks["match_report"]["key"] == "F6" and checks["chat_keys"]["scan_codes"]
+            and checks["match_report"]["champion_names"]
+            and checks["coach"] == {"synthetic": True, "lines": 1, "sent": False}
             and not checks["chat_keys"]["sent"], "report_preview_failed")
     require(checks.get("aramhex") == {"patch": "16.24", "seq": 27, "hero_augments": 24596,
                                       "destiny_items": 303, "pentakill": 687, "pages": 3},

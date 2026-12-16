@@ -6,6 +6,8 @@ import pytest
 
 from haikesi import draft_chat, game
 
+BODY = "\n".join(f"{n}楼 战绩暂缺" for n in range(1, 6))
+
 
 @pytest.fixture
 def draft(monkeypatch, tmp_path):
@@ -49,7 +51,7 @@ def test_bound_short_encoded_and_qualified_room_identifiers(draft, field):
     expected = "draft-A@champ.example" if field == "id" else "opaque"
     assert client.draft_conversation() == expected
     draft.selection["chatDetails"] = dict(chatRoomName="draft-A@champ.example")
-    client.post_draft_report(expected, "【海克斯选人】测试", lambda: True)
+    client.post_draft_report(expected, BODY, lambda: True)
     client._session.post.assert_called_once()
     assert client._session.post.call_args.args[0].endswith(f"/{expected}/messages")
 
@@ -60,7 +62,7 @@ def test_queue_placeholder_requires_an_independent_confirmed_queue(draft, placeh
     client = draft.client
     state = client.poll()
     assert draft_chat.ready(state) and len(state.match_seats) == 5
-    client.post_draft_report(client.draft_conversation(), "【海克斯选人】测试", lambda: True)
+    client.post_draft_report(client.draft_conversation(), BODY, lambda: True)
     client._session.post.assert_called_once()
     draft.data.pop("queue")
     unknown = client.poll()
@@ -113,5 +115,21 @@ def test_final_revalidation_rejects_changed_draft_after_placeholders(draft, chan
     room = draft.client.draft_conversation()
     draft.selection.update(change)
     with pytest.raises(game.DraftChanged):
-        draft.client.post_draft_report(room, "【海克斯选人】测试", lambda: True)
+        draft.client.post_draft_report(room, BODY, lambda: True)
+    draft.client._session.post.assert_not_called()
+
+
+@pytest.mark.parametrize("body", [
+    BODY.replace("\n", space) for space in ("", " ", r"\n", "\r", "\r\n", "\n\n", "\u2028")
+] + [
+    None, b"body", "", "【海克斯选人】测试", BODY + " ", BODY + "\n", BODY + "\x00",
+    BODY + "\n/all test", BODY[:-1], BODY.rsplit("\n", 1)[0], BODY.replace("4楼", "1楼"),
+    BODY.replace("2楼", "2楼\u200b"), BODY.replace("战绩暂缺", "自定义文字"),
+    BODY.replace("战绩暂缺", "战绩暂缺\t"), "x" * (game.DRAFT_CHAT_LIMIT + 1),
+])
+def test_report_rejects_wrong_seat_count_or_arbitrary_text_before_post(draft, body):
+    assert draft_chat.ready(draft.client.poll())
+    room = draft.client.draft_conversation()
+    with pytest.raises(game.DraftChanged):
+        draft.client.post_draft_report(room, body, lambda: True)
     draft.client._session.post.assert_not_called()

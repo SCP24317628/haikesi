@@ -6,6 +6,7 @@ from unittest.mock import MagicMock, Mock
 import pytest
 
 from haikesi import game
+from haikesi.report_lines import format_lines
 
 
 def roster(n):
@@ -46,12 +47,20 @@ def draft(monkeypatch, tmp_path):
     c.close()
 
 
-@pytest.mark.parametrize("suffix", ["\n2楼", "\r", "\t", "\0", "\u2028", "字"*220])
-def test_multiline_details_or_long_text_never_leave_assistant(draft, suffix):
+@pytest.mark.parametrize("suffix", ["\n2楼 战绩暂缺", "\n/team 2楼 战绩暂缺", "\r", "\t", "\0", "\u2028", "字"*220])
+def test_wrong_number_of_floors_and_non_report_text_are_rejected(draft, suffix):
     c = draft.client
     c.poll()
     with pytest.raises(game.DraftChanged):
-        c.post_draft_report(c.draft_conversation(), "【海克斯选人】测试" + suffix, lambda: True)
+        c.post_draft_report(c.draft_conversation(), format_lines([None], 50) + suffix, lambda: True)
+    c._session.post.assert_not_called()
+
+
+def test_draft_room_does_not_accept_in_game_champion_header(draft):
+    c = draft.client
+    assert c.poll().draft_seats[0].hero == "10"
+    with pytest.raises(game.DraftChanged):
+        c.post_draft_report(c.draft_conversation(), "凯尔 单人不分档 | 战绩暂缺", lambda: True)
     c._session.post.assert_not_called()
 
 
@@ -66,8 +75,11 @@ def test_custom_selection_and_game_history_allow_only_friendly_seats(draft, size
     for seat in state.draft_seats:
         assert list(c.draft_history(seat, lambda: True))
     assert len(draft.histories) == size
-    c.post_draft_report(c.draft_conversation(), "【海克斯选人】测试", lambda: True)
+    body = format_lines([None] * size, 50)
+    c.post_draft_report(c.draft_conversation(), body, lambda: True)
     c._session.post.assert_called_once()
+    assert c._session.post.call_args.kwargs["json"] == {"type": "chat", "body": body}
+    assert len(body.split("\n")) == size
     for phase in ("GameStart", "Reconnect", "InProgress"):
         draft.phase = phase
         playing = c.poll()
@@ -109,7 +121,7 @@ def test_request_cannot_outlive_its_custom_selection(draft, change):
     room = c.draft_conversation()
     draft.selection.update(change)
     with pytest.raises(game.DraftChanged):
-        c.post_draft_report(room, "【海克斯选人】测试", lambda: True)
+        c.post_draft_report(room, format_lines([None], 50), lambda: True)
     c._session.post.assert_not_called()
 
 

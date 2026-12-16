@@ -68,8 +68,8 @@ if __name__ == "__main__":
     app.processEvents()
     assert (view.width(), view.height()) == (900, 650)
     assert view.hotkey_hint.width() >= view.hotkey_hint.sizeHint().width()
-    assert all(word in view.hotkey_hint.text() for word in ("F6", "按住 Tab", "P"))
-    assert not any(word in view.hotkey_hint.text() for word in ("F12", "F7", "Ctrl"))
+    assert all(word in view.hotkey_hint.text() for word in ("按住 Tab", "P"))
+    assert not any(word in view.hotkey_hint.text() for word in ("F12", "F7", "F6", "F8", "Ctrl"))
     view.options["report_enabled"] = False
     assert "F6" not in view.shortcut_text() and "按住 Tab" in view.shortcut_text()
     assert view.tabs.tabText(0) == "英雄优选与加点"

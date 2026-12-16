@@ -77,6 +77,12 @@ def stop_test(process, executable):
 def check_startup(executable, profile, report):
     temp = profile / "临时 解压"
     temp.mkdir()
+    # --offline still supports local recognition. A build-time startup check
+    # must not open a second capture session over a user's ongoing game.
+    settings = profile / "HaikesiPure" / "settings.json"
+    settings.parent.mkdir()
+    settings.write_text(json.dumps({"paused": True}), encoding="utf-8")
+    report["recognition_paused"] = True
     environment = dict(os.environ)
     environment.pop("QT_QPA_PLATFORM", None)
     environment.update(LOCALAPPDATA=str(profile), APPDATA=str(profile), USERPROFILE=str(profile),

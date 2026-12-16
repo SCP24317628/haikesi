@@ -76,7 +76,6 @@ def save_settings(c, games, enabled):
     dialog = SettingsDialog(c.settings, c.view)
     toggle = dialog.controls["report_enabled"]
     samples = dialog.report_games
-    assert draft_chat.KEY in toggle.text() and "全队可见" in toggle.text()
     assert [samples.itemData(i) for i in range(samples.count())] == [20, 50, 100]
     toggle.setChecked(True)
     samples.setCurrentIndex(samples.findData(games))
@@ -89,16 +88,17 @@ def save_settings(c, games, enabled):
     c.view.settings_changed.emit()
 
 
-def test_draft_settings_persist_scope_and_disable_both_entry_points(ui):
+def test_draft_settings_persist_scope_without_exposing_controls(ui):
     c, draft = ui.c, ui.draft
     assert c.view.options["report_games"] == 50
     c.events.game.emit(selection())
     for games in [20, 100, 50]:
         save_settings(c, games, enabled=True)
         assert ui.keys[c.report_key] == ("F6", 0)
-        assert "F6" in draft.report_status.text()
-        assert str(games) in draft.report_status.text()
-        assert "全队可见" in draft.report_status.text()
+        assert draft.report_bar.isHidden() and not draft.report_status.text()
+        assert draft.report_button.isHidden() and not draft.report_button.toolTip()
+        hint = c.view.hotkey_hint.text() + c.view.hotkey_hint.toolTip()
+        assert not any(term in hint for term in ("F6", "F7", "F8", "队聊", "简报"))
     save_settings(c, 100, enabled=False)
     assert c.report_key not in ui.keys and draft.report_bar.isHidden()
     assert not draft.report_button.isEnabled()
@@ -106,8 +106,8 @@ def test_draft_settings_persist_scope_and_disable_both_entry_points(ui):
     c.report_key.callback()
     assert not ui.pending
     save_settings(c, 20, enabled=True)
-    assert not draft.report_bar.isHidden()
-    draft.report_button.click()
+    assert draft.report_bar.isHidden()
+    c.report_key.callback()
     ui.pending.pop()()
     assert ui.worker.call_args.args[2] == 20
 
@@ -124,7 +124,7 @@ def test_five_seats_button_shortcut_busy_and_cooldown(ui):
     c.tick()
     ui.foreground.return_value = True
     c.events.game.emit(state)
-    assert not draft.report_bar.isHidden() and draft.report_button.isEnabled()
+    assert draft.report_button.isHidden() and draft.report_button.isEnabled()
     ui.foreground.return_value = False
     c.report_key.callback()
     assert not ui.pending  # Neither entering champ select nor an unrelated app can trigger it.
@@ -132,6 +132,7 @@ def test_five_seats_button_shortcut_busy_and_cooldown(ui):
     draft.report_button.click()
     assert not draft.report_button.isEnabled()
     assert len(ui.pending) == 1 and "正在" in draft.report_status.text()
+    assert not draft.report_bar.isHidden() and draft.report_button.isHidden()
     c.events.game.emit(replace(state))
     c.report_key.callback()
     draft.report_button.click()
@@ -140,6 +141,7 @@ def test_five_seats_button_shortcut_busy_and_cooldown(ui):
     assert ui.worker.call_count == 1
     assert ui.worker.call_args.args[:3] == (state, c.store, 50)
     assert draft.report_button.isEnabled() and "模拟队聊已发送" in draft.report_status.text()
+    assert draft.report_button.isHidden()
     c.report_key.callback()
     draft.report_button.click()
     assert not ui.pending and "稍后" in draft.report_status.text()
@@ -154,9 +156,10 @@ def test_wait_for_current_chat_binding_before_enabling_send(ui):
     c, draft = ui.c, ui.draft
     state = selection()
     c.events.game.emit(replace(state, draft_room=""))
-    assert "等待" in draft.report_status.text() and not draft.report_button.isEnabled()
+    assert draft.report_bar.isHidden() and not draft.report_button.isEnabled()
     c.report_key.callback()
-    assert not ui.pending
+    assert not ui.pending and "等待" in draft.report_status.text()
+    assert "F6" not in draft.report_status.text()
     c.events.game.emit(state)
     assert not draft.report_button.isEnabled() and len(ui.pending) == 1
     c.report_key.callback()
@@ -164,7 +167,7 @@ def test_wait_for_current_chat_binding_before_enabling_send(ui):
     ui.pending.pop()()
     assert "模拟队聊已发送" in draft.report_status.text()
     c.events.game.emit(replace(state, draft_room=""))
-    assert "等待" in draft.report_status.text() and not draft.report_button.isEnabled()
+    assert draft.report_bar.isHidden() and not draft.report_button.isEnabled()
 
 
 def test_previous_draft_cannot_update_the_new_report(ui):
@@ -187,14 +190,22 @@ def test_previous_draft_cannot_update_the_new_report(ui):
     assert not ui.pending
 
 
-def test_key_conflict_keeps_explicit_button_and_failure_does_not_send_again(ui, monkeypatch):
+def test_key_conflict_does_not_offer_an_alternative_button(ui, monkeypatch):
     c, draft = ui.c, ui.draft
     monkeypatch.setattr(HotkeyFilter, "register", lambda key, name: key is not c.report_key)
     c.apply_settings()
     c.events.game.emit(selection())
-    assert "占用" in draft.report_status.text() and draft.report_button.isEnabled()
+    assert draft.report_bar.isHidden() and draft.report_button.isHidden()
+    assert not draft.report_status.text()
+    c.report_key.callback()
+    assert not ui.pending
+
+
+def test_failure_does_not_send_again(ui):
+    c, draft = ui.c, ui.draft
+    c.events.game.emit(selection())
     ui.worker.side_effect = RuntimeError("sample-private-exception")
-    draft.report_button.click()
+    c.report_key.callback()
     ui.pending.pop()()
     assert "sample-private-exception" not in draft.report_status.text()
     assert "确认" in draft.report_status.text()
@@ -263,14 +274,14 @@ def test_draft_hotkey_released_on_alt_tab_and_on_start(ui):
     c = ui.c
     assert not ui.keys
     c.events.game.emit(selection())
-    assert ui.keys == {c.report_key: ("F6", 0)}
+    assert ui.keys == {c.report_key: ("F6", 0), c.draft_coach_key: ("F8", 0)}
     ui.foreground.return_value = False
     c.tick()
     assert not ui.keys
     c.report_key.callback()
     ui.foreground.return_value = True
     c.tick()
-    assert ui.keys == {c.report_key: ("F6", 0)}
+    assert ui.keys == {c.report_key: ("F6", 0), c.draft_coach_key: ("F8", 0)}
     c.events.game.emit(replace(selection(), phase="GameStart", in_game=True))
     assert not ui.keys and not ui.pending
 
@@ -290,7 +301,10 @@ def test_hold_tab_in_game_does_not_consume_key_or_send_chat(ui, monkeypatch, ena
     c.detail.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
     state = replace(selection(), phase="InProgress", in_game=True)
     c.events.game.emit(state)
-    assert ui.keys == ({c.match_key: ("F6", 0)} if enabled else {})
+    expected = {}
+    if enabled:
+        expected.update({c.match_key: ("F6", 0), c.match_coach_key: ("F8", 0)})
+    assert ui.keys == expected
     assert c.guide_timer.isActive()
     assert c.current_context is None
     for key in (0x76, ord("G"), ord("H"), ord("J")):
@@ -362,7 +376,9 @@ def test_conflict_never_claims_an_alternate_key_or_disables_tab(ui, monkeypatch)
     monkeypatch.setattr(HotkeyFilter, "register", lambda key, name: False)
     monkeypatch.setattr(HotkeyFilter, "_down", staticmethod(lambda vk: vk == 9))
     c.events.game.emit(replace(selection(), phase="InProgress", in_game=True))
-    assert "F6 被占用" in c.view.hotkey_hint.text()
+    hint = c.view.hotkey_hint.text() + c.view.hotkey_hint.toolTip()
+    assert not any(term in hint for term in ("F6", "F7", "F8", "队聊", "简报", "被占用"))
+    c.match_feedback.assert_not_called()
     assert not ui.keys and c.guide_timer.isActive()
     c.poll_guide_keys()
     assert c.detail.isVisible() and not ui.pending

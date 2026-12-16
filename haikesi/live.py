@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 import warnings
 
 import requests
@@ -11,6 +12,8 @@ from urllib3.exceptions import InsecureRequestWarning
 
 _URL = "https://127.0.0.1:2999/liveclientdata/allgamedata"
 _LIMIT = 2 * 1024 * 1024
+_RAW_CHAMPION = re.compile(r"(?:game_character_displayname_([a-z0-9]+)|character_([a-z0-9]+)_name)",
+                           re.IGNORECASE | re.ASCII)
 
 
 def _empty():
@@ -39,18 +42,23 @@ def _id(value):
     return value if value.isascii() and value.isdecimal() and 1 <= len(value) <= 9 and value[0] != "0" else ""
 
 
-def _champion(row, heroes):
+def live_champion(row, heroes, *, require_raw=False):
+    """Match both Live Client key formats against an exact, unique game alias."""
     hid = _id(row.get("championId"))
     raw = row.get("rawChampionName")
-    prefix = "game_character_displayname_"
-    if isinstance(raw, str) and raw.lower().startswith(prefix):
-        alias = raw[len(prefix):].casefold()
-        ids = [k for k, h in heroes.items() if alias and str(h.get("alias", "")).casefold() == alias]
+    key = _RAW_CHAMPION.fullmatch(raw) if isinstance(raw, str) else None
+    if key:
+        alias = (key[1] or key[2]).casefold()
+        ids = [k for k, h in heroes.items() if str(h.get("alias", "")).casefold() == alias]
+    elif require_raw or (isinstance(raw, str) and raw.lower().startswith(
+            ("game_character_displayname_", "character_"))):
+        return None
     elif hid in heroes:
         ids = [hid]
     else:
         label = row.get("championName")
-        ids = [k for k, h in heroes.items() if label and label in (h.get("name"), h.get("alias"))]
+        # On zh_CN championName can be the official title (星籁歌姬), not the name.
+        ids = [k for k, h in heroes.items() if label and label in (h.get("name"), h.get("nick"), h.get("alias"))]
     if len(ids) == 1 and (not hid or hid == ids[0]):
         return ids[0]
     return None
@@ -119,7 +127,7 @@ def _team_context(result, players, local, heroes, store):
         side = row.get("team")
         if row is local or side not in (team, opposite):
             continue
-        hid = _champion(row, heroes)
+        hid = live_champion(row, heroes)
         if not hid:
             if side == team:
                 result["unresolved_team"] = True
@@ -150,7 +158,7 @@ def parse_live(data, hero_id, store):
         return _empty()
     heroes = store.heroes()
     local = _local(active, players)
-    if not local or str(hero_id) not in heroes or _champion(local, heroes) != str(hero_id):
+    if not local or str(hero_id) not in heroes or live_champion(local, heroes) != str(hero_id):
         return _empty()
     team = local.get("team")
     if team not in ("ORDER", "CHAOS"):

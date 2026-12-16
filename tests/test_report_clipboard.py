@@ -6,11 +6,21 @@ from types import SimpleNamespace
 import pytest
 
 from haikesi import report_clipboard as clip
+from haikesi.coach import format_coach
+from haikesi.data import DataStore
+from haikesi.runtime import resources
 
 
 OWNER = 0x100FF
 TEXT = 13
-COMMAND = "/team 海克斯匹配近50场 胜率/KDA 吉格斯 55%/3.25"
+COMMAND = "/team 凯特琳 千里马 | 海斗胜率58% | KDA 5.1"
+SECOND = "/team 卡蜜尔 中等马 | 海斗胜率54% | KDA 4.1"
+ROOT = resources() / "tencent"
+STORE = DataStore(ROOT, ROOT, client=object())
+TEAM = ["516", "201", "51", "222", "119"]
+COACH = "/team " + format_coach(TEAM, STORE, enemies=["11", "238", "67", "103", "40"])
+OLD_SUMMARY = "阵容分析｜单人前排，物理输出偏多"
+OLD_ADVICE = "团战建议｜前排留控制保护后排，先打最近的目标"
 SECRET = "本地测试\r\n符号 🐈 和汉字"
 
 
@@ -111,7 +121,9 @@ class FakeWindows:
         return handle
 
     def GlobalAlloc(self, flags, size):
-        assert self.opened and flags == 0x42 and not self.empties
+        assert self.opened and flags == 0x42
+        # Allocate before each clear, including the second and later seats.
+        assert not self.empties or (self.exclude in self.formats and TEXT in self.formats)
         if self.fail_alloc == self.allocations:
             return 0
         return self._allocate(bytes(size))
@@ -293,8 +305,86 @@ def test_if_publish_and_rollback_both_fail_lease_only_allows_recovery(sim, monke
     assert sim.content() == wide("more recent" if new_copy else SECRET)
 
 
-@pytest.mark.parametrize("command", ["", "/all 1", "/team /all 2", "/team \n", "/team x\0x", "/team " + "x"*121])
+@pytest.mark.parametrize("command", ["", "/all 1", "/team /all 2", "/team \n", "/team x\0x", "/team " + "x"*121,
+                                     COMMAND.replace("凯特琳", "1楼"), COMMAND.replace("凯特琳", "召唤师姓名"),
+                                     COMMAND.replace("千里马", "🦄 千里马"), COMMAND + " | 海斗综合分3320",
+                                     COMMAND + " | 海斗综合分暂无", COMMAND + " | 暂无",
+                                     COACH + "\r", COACH + "\n" + COACH, COACH + "/all",
+                                     "/team " + OLD_SUMMARY, "/team " + OLD_ADVICE,
+                                     "/team " + OLD_SUMMARY + "\n" + OLD_ADVICE,
+                                     "/team " + format_coach(TEAM, STORE, draft=True)])
 def test_commands_are_single_line_and_team_only(sim, command):
     assert clip.open_report(OWNER, command) is None
     assert clip.open_report(0, COMMAND) is None
     assert not sim.opens
+
+
+def test_f6_lease_only_accepts_more_f6_lines(sim):
+    sim.replace({TEXT: wide(SECRET)})
+    lease = clip.open_report(OWNER, COMMAND)
+    assert lease.current() and sim.content() == wide(COMMAND)
+    opens = sim.opens
+    assert not lease.replace(COACH)
+    assert not lease.replace(COMMAND.replace("凯特琳", "1楼"))
+    assert not lease.replace(SECOND.replace("中等马", "🐎 中等马"))
+    assert not lease.replace(SECOND + " | 海斗综合分2680")
+    assert sim.opens == opens and sim.content() == wide(COMMAND)
+    assert lease.replace(SECOND) and lease.current() and sim.content() == wide(SECOND)
+    assert lease.restore() and sim.content() == wide(SECRET)
+
+
+@pytest.mark.parametrize("new_copy", [False, True])
+def test_manual_coach_allows_one_complete_command_only(sim, new_copy):
+    sim.replace({TEXT: wide(SECRET)})
+    assert COACH.startswith("/team 团战建议｜") and COACH.isprintable()
+    lease = clip.open_report(OWNER, COACH)
+    assert lease.current() and sim.content() == wide(COACH)
+    opens = sim.opens
+    assert not lease.replace(COACH) and not lease.replace(COMMAND)
+    assert sim.opens == opens and sim.content() == wide(COACH)
+    if new_copy:
+        sim.replace({TEXT: wide("new copy")})
+    assert lease.restore() and sim.content() == wide("new copy" if new_copy else SECRET)
+
+
+@pytest.mark.parametrize("body,accepted", [
+    ("中" * 78 + "A", True),   # 235 UTF-8 bytes, excluding the /team prefix.
+    ("中" * 78 + "AB", False),
+    ("A" * 120, True),         # 240 UTF-16 bytes.
+    ("A" * 121, False),
+    ("A" * 118 + "🦄", True),
+    ("A" * 119 + "🦄", False),
+])
+def test_clipboard_enforces_byte_caps_independently_of_coach_content(sim, monkeypatch, body, accepted):
+    monkeypatch.setattr("haikesi.coach.valid_coach_line", lambda line: line == body)
+    command = "/team " + body
+    lease = clip.open_report(OWNER, command)
+    if accepted:
+        assert lease.current() and sim.content() == wide(command) and lease.restore()
+    else:
+        assert lease is None and not sim.opens
+
+
+@pytest.mark.parametrize("fault", [None, "new", "alloc", "marker", "text", "busy", "invalid"])
+def test_next_line_keeps_original_copy_and_never_overwrites_a_new_one(sim, fault):
+    sim.replace({TEXT: wide(SECRET)})
+    lease = clip.open_report(OWNER, COMMAND)
+    command = SECOND
+    if fault == "new":
+        sim.replace({TEXT: wide("user copy")})
+    elif fault == "alloc":
+        sim.fail_alloc = sim.allocations + 1
+    elif fault in ("marker", "text"):
+        sim.fail_set = sim.exclude if fault == "marker" else TEXT
+    elif fault == "busy":
+        sim.busy = True
+    elif fault == "invalid":
+        command += "\n/all x"
+    assert lease.replace(command) == (fault is None)
+    sim.busy = False
+    if fault is None:
+        assert lease.current() and sim.content() == wide(SECOND)
+    if fault in ("marker", "text"):
+        assert not lease.current() and not lease.replace(SECOND)
+    assert lease.restore()
+    assert sim.content() == wide("user copy" if fault == "new" else SECRET)

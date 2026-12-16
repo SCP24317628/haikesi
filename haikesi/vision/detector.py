@@ -1364,10 +1364,10 @@ class AugmentDetector:
             self._stable = replace(offer, pending_columns=(False,) * len(offer.slots))
             return self._stable
         self._mark_display_pending(offer, fresh)
-        # 上一轮已进入单列待确认的同名读数，这轮是确认，不是又一次换牌。
-        # 连续点不同列刷新时，不能把前一列的确认和后一列的新卡合算成整组变化。
+        # 只把已知卡变成另一张已知卡计入整组换牌。漏读列恢复、上一轮的
+        # 单列候选再次读到时，仍走下方逐列确认，保留未变化列的提示。
         changed = [i for i, (old, new) in enumerate(zip(self._stable.slots, offer.slots))
-                   if fresh[i] and new and old != new
+                   if fresh[i] and old is not None and new and old != new
                    and not (self._pending[i] and self._pending[i]["aid"] == new)]
         now = time.monotonic()
         if self.group_confirm and self._group_target is None and len(changed) >= 2:

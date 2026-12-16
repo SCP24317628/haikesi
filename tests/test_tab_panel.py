@@ -25,12 +25,12 @@ def test_tab_reserved_areas(width, height):
     game = Rect(-width - 80, -150, width, height)
     for content in (264, 557, 608):
         rect = panel_rect(game, content)
-        assert rect and rect.left >= game.left + round(.785 * width)
-        assert rect.right == game.right - round(20 * height / 1080)
+        assert rect and rect.left >= game.left + round(.5 * width + .66 * height)
+        assert rect.right == game.right - round(12 * height / 1080)
         assert rect.top > shop_rect(game).bottom
         assert rect.bottom <= game.bottom - round(.32 * height)
-        assert abs(rect.height - content * rect.width / 368) <= .5
-        assert rect.width >= 202
+        assert abs(rect.height - content * rect.width / 224) <= .5
+        assert 128 <= rect.width <= round(224 * height / 1080)
         shifted = panel_rect(Rect(0, 0, width, height), content)
         assert shifted == Rect(rect.left - game.left, rect.top - game.top, rect.width, rect.height)
 
@@ -42,12 +42,23 @@ def test_narrow_window_reserves_scoreboard_by_height(width, height):
     if width / height < 1.5:
         assert panel is None
     else:
-        assert panel and panel.left >= round(width / 2 + .507 * height)
+        assert panel and panel.left >= round(width / 2 + .66 * height)
+
+
+def test_1440p_mayhem_scoreboard_includes_the_right_augment_grid():
+    # The item rows end around 2040 but the extra augment column extends past 2180.
+    game = Rect(0, 0, 2560, 1440)
+    board = Rect(345, 290, 1870, 680)
+    for content in (264, 480, 520, 562):
+        guide = panel_rect(game, content)
+        assert guide and guide.left >= board.right + 15 and guide.width <= 300
+        assert guide.right < game.right and guide.bottom <= 980
+        assert not _overlap(guide, board)
 
 
 def test_tab_moves_shrinks_or_hides_without_covering_other_guides():
     game = Rect(0, 0, 1920, 1080)
-    normal = Rect(1532, 130, 368, 557)
+    normal = Rect(1684, 130, 224, 557)
     assert panel_rect(game, 557) == normal
     shop = Rect(357, 176, 1106, 706)
     destiny = Rect(14, 254, 244, 319)

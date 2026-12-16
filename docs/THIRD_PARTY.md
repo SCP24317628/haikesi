@@ -1,10 +1,10 @@
 # 第三方组件、模型与数据来源
 
-适用于 Windows x64 纯净版 3.0 的候选版和正式版，涵盖安装版与绿色版。精确安装版本、依赖关系、许可原文路径与 SHA-256 见 [licenses/inventory.json](licenses/inventory.json)。该清单包含构建和测试环境中的包，不能据此认定每个包都已被 PyInstaller 装入运行包。以构建产物清单为准。
+适用于海克斯助手 · 纯净版 4.0（Windows x64）。精确安装版本、依赖关系、许可原文路径与 SHA-256 见 [licenses/inventory.json](licenses/inventory.json)。该清单包含构建和测试环境中的包，不能据此认定每个包都已被 PyInstaller 装入运行包。以构建产物清单为准。
 
-选人和局内战绩简报的队内称号和海斗分计算参考 [WJZ-P/sona 的公开设计](https://github.com/WJZ-P/sona/tree/f820bd0bc17c279da14bedbd57c620f321a1715f)，上游项目采用 [AGPL-3.0](https://github.com/WJZ-P/sona/blob/f820bd0bc17c279da14bedbd57c620f321a1715f/LICENSE)。本助手使用 Python 独立实现，基于本机客户端可见的游戏记录统计。历史范围和可用数据不同，分档可能与 Sona 不同。
+个人战绩统计中的海斗分计算参考 [WJZ-P/sona 的公开设计](https://github.com/WJZ-P/sona/tree/f820bd0bc17c279da14bedbd57c620f321a1715f)，上游项目采用 [AGPL-3.0](https://github.com/WJZ-P/sona/blob/f820bd0bc17c279da14bedbd57c620f321a1715f/LICENSE)。本助手使用 Python 独立实现，基于本机客户端可见的游戏记录统计。历史范围和可用数据不同，计算结果可能与 Sona 不同。
 
-安装程序由 [Inno Setup](https://jrsoftware.org/isinfo.php) 6.7.3 制作，版权归 Jordan Russell 和 Martijn Laan 等作者所有。简体中文安装向导采用 [Inno Setup 的社区译文](https://github.com/jrsoftware/issrc/blob/is-6_7_4/Files/Languages/Unofficial/ChineseSimplified.isl)，原译文和作者信息保留在源码仓库的 `packaging/ChineseSimplified.isl`。本项目在安装脚本中单独定义产品说明。
+安装程序由 [Inno Setup](https://jrsoftware.org/isinfo.php) 6.7 系列制作，版权归 Jordan Russell 和 Martijn Laan 等作者所有。简体中文安装向导采用 [Inno Setup 的社区译文](https://github.com/jrsoftware/issrc/blob/is-6_7_4/Files/Languages/Unofficial/ChineseSimplified.isl)，原译文和作者信息保留在源码仓库的 `packaging/ChineseSimplified.isl`。本项目在安装脚本中单独定义产品说明。
 
 ## 1. 许可证原文与生成方式
 

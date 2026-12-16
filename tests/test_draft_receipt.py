@@ -10,7 +10,7 @@ from haikesi import game
 
 
 ROOM = "draft-fixture@champ.example"
-BODY = "【海克斯选人】测试简报 1楼 英雄"
+BODY = "1楼 战绩暂缺\n2楼 战绩暂缺"
 MID = "msg-1:abc.xyz"
 URL = f"https://127.0.0.1:10101/lol-chat/v1/conversations/{ROOM}/messages"
 
@@ -89,6 +89,23 @@ def test_only_verified_local_message_still_present_counts_as_retained(draft, sta
     draft.transport.get.assert_called_once()
     draft.post.close.assert_called_once()
     draft.reply.close.assert_called_once()
+
+
+@pytest.mark.parametrize("source", ["receipt", "message"])
+def test_crlf_is_equivalent_on_readback_only(draft, source):
+    getattr(draft, source)["body"] = BODY.replace("\n", "\r\n")
+    assert draft.submit() == "retained"
+    draft.transport.get.assert_called_once()
+
+
+@pytest.mark.parametrize("source", ["receipt", "message"])
+@pytest.mark.parametrize("body", [
+    BODY.replace("\n", space) for space in ("", " ", r"\n", "\r", "\n\n", "\u2028")
+] + [BODY[:-1], BODY.split("\n")[0], BODY.replace("2楼", "3楼"), BODY + "\n", None, [BODY]])
+def test_merged_or_edited_lines_do_not_confirm_a_send(draft, source, body):
+    getattr(draft, source)["body"] = body
+    assert draft.submit() == "unconfirmed"
+    assert draft.transport.get.call_count == int(source == "message")
 
 
 @pytest.mark.parametrize("source", ["receipt", "message"])

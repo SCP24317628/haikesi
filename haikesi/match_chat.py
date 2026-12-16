@@ -5,7 +5,7 @@ import concurrent.futures
 import ctypes
 from ctypes import wintypes
 from dataclasses import dataclass
-import re
+import struct
 import sys
 from time import monotonic
 
@@ -15,11 +15,13 @@ from .game import GameState, HEX_QUEUES, report_size_ok
 from .live import LiveReader
 from .match_report import format_match_report
 from .report_clipboard import open_report
+from .report_lines import valid_match_lines
 from .vision import window as win
 
 STALE = "本局队伍或窗口发生变化，已取消简报"
 NO_TEAM = "暂时无法核实本局己方阵容，未发送"
 NO_STATS = "本局队友的近期战绩暂缺，未发送"
+INPUT_TIMEOUT = 9.0
 
 
 @dataclass(frozen=True)
@@ -29,6 +31,7 @@ class Request:
     deadline: float
     limit: int
     automatic: bool = False
+    coach: bool = False
 
 
 def playing(state):
@@ -57,6 +60,22 @@ def _verified_team(state, live):
     members = [state.hero_id, *live["allies"]]
     return (not live.get("result") and len(members) == len(state.match_seats)
             and set(members) == {seat.hero for seat in state.match_seats})
+
+
+def prepare_coach(state, store, active):
+    """Use the current game roster, without reading anyone's match history."""
+    from .coach import format_coach
+
+    if not ready(state) or not active():
+        return Result(NO_TEAM)
+    live = LiveReader(store).read(state.hero_id)
+    if not _verified_team(state, live) or not active():
+        return Result(NO_TEAM)
+    try:
+        text = format_coach([s.hero for s in state.match_seats], store, enemies=live.get("enemies", ()))
+    except ValueError:
+        return Result(NO_TEAM)
+    return Result("", text) if active() else Result(STALE)
 
 
 def prepare(state, store, limit, client, active):
@@ -105,16 +124,24 @@ class _Input(ctypes.Structure):
     _fields_ = [("kind", wintypes.DWORD), ("payload", _Payload)]
 
 
-def team_command(text, *, custom=False, count=5):
-    # Only this single, bounded report format is accepted. Never honor a caller's
-    # channel prefix, newlines, tabs, navigation keys or additional commands.
-    mode = "海克斯匹配" if custom else "海克斯"
-    if (not isinstance(text, str) or len(text) > 120 or len(text.encode("utf-8")) > 235
-            or not re.fullmatch(mode + r"近(?:20|50|100)场 胜率/KDA [\u4e00-\u9fffA-Za-z0-9| .%+/]+", text)
-            or not 1 <= count <= 5 or (count != 5 and not custom)
-            or text.count("|") != count-1 or re.search(r"/(?!KDA |\d)", text)):
+def team_commands(text, *, custom=False, count=5, coach=False) -> tuple[str, ...]:
+    """Validate the requested report before opening chat. LF is a separator only."""
+    if type(coach) is not bool or type(custom) is not bool or type(count) is not int:
+        raise ValueError("队伍简报格式不正确")
+    if coach:
+        from .coach import valid_coach_lines
+
+        if not valid_coach_lines(text):
+            raise ValueError("教练简报格式不正确")
+    elif not 1 <= count <= 5 or (count != 5 and not custom) or not valid_match_lines(text, count):
         raise ValueError("战绩简报格式不正确")
-    return "/team " + text
+    lines = text.split("\n")
+    if len(lines) != (1 if coach else count) or any(
+            not line or not line.isprintable() or line.startswith("/")
+            or len(line.encode("utf-16-le")) > 240 or len(line.encode("utf-8")) > 235
+            for line in lines):
+        raise ValueError("队伍简报格式不正确")
+    return tuple("/team " + line for line in lines)
 
 
 _ENTER = (0x0D,)
@@ -125,6 +152,7 @@ _KEYEVENTF_KEYUP = 0x02
 _KEYEVENTF_UNICODE = 0x04
 _KEYEVENTF_SCANCODE = 0x08
 _HOLD_MS = 60
+_LINE_GAP_MS = 600
 
 
 def _events(keys):
@@ -140,8 +168,16 @@ def _events(keys):
 
 
 def _unicode(command):
-    return _events([(0, ord(c), _KEYEVENTF_UNICODE | edge)
-                    for c in command for edge in (0, _KEYEVENTF_KEYUP)])
+    # KEYBDINPUT.wScan is a WORD. Non-BMP titles need both UTF-16 surrogates.
+    units = struct.iter_unpack("<H", command.encode("utf-16-le"))
+    return _events([(0, unit, _KEYEVENTF_UNICODE | edge)
+                    for (unit,) in units for edge in (0, _KEYEVENTF_KEYUP)])
+
+
+def _clipboard_sequence():
+    # Observe copies without opening or reading the user's clipboard. The lease
+    # verifies its own updates once a paste is possible.
+    return ctypes.windll.user32.GetClipboardSequenceNumber()
 
 
 def busy(ignore=()):
@@ -203,10 +239,14 @@ class Outcome:
 class Submission:
     """UI-thread steps. Each delay starts after the previous step has actually run."""
     def __init__(self, request, text, active, owner):
-        self.command = team_command(text, custom=request.state.custom_game,
-                                    count=len(request.state.match_seats))
+        if request.coach and request.automatic:
+            raise ValueError("教练简报只能手动发送")
+        self.commands = team_commands(text, custom=request.state.custom_game,
+                                      count=len(request.state.match_seats), coach=request.coach)
+        self.index = 0
         self.request, self.active, self.owner = request, active, owner
         self.lease = None
+        self._sequence = None
         self.restore_after = 0.
         self.stage = "open"
         self.attempted = False
@@ -231,7 +271,8 @@ class Submission:
     def _allowed(self, ignore=()):
         target = self.request.target
         return (self.active() and game_target() == target and not busy(ignore) and game_focus(target[0])
-                and self.active() and win.foreground_window() == target[0])
+                and self.active() and monotonic() < self.request.deadline
+                and win.foreground_window() == target[0])
 
     def _end(self, message, code):
         self._release()
@@ -240,6 +281,9 @@ class Submission:
 
     def _incomplete(self):
         return self._end("系统未完整接收按键，请检查聊天框。不会自动重发", self.stage + "_incomplete")
+
+    def _clipboard_changed(self):
+        return self._end("剪贴板已变化或正在使用，已停止。请检查聊天框", "clipboard_changed")
 
     def advance(self):
         """Return milliseconds to wait or the terminal result. The owner always calls restore()."""
@@ -258,24 +302,36 @@ class Submission:
                 return self._incomplete()
             # GetAsyncKeyState may still reflect the release just queued. The
             # following press always rechecks all keys without an exclusion.
-            if self.stage != "send" and not self._allowed(held):
+            last = self.stage == "send" and self.index + 1 == len(self.commands)
+            if not last and not self._allowed(held):
                 return self.cancel()
             return self._next_stage()
 
         if not self._allowed():
             return self.cancel()
+        if self.lease is None:
+            sequence = _clipboard_sequence()
+            if self._sequence is not None and sequence != self._sequence:
+                return self._clipboard_changed()
+            self._sequence = sequence
         stage = self.stage
+        command = self.commands[self.index]
         if stage == "body":
-            self.lease = open_report(self.owner, self.command)
+            if self.index == 0:
+                self.lease = open_report(self.owner, command)
+            elif self.lease and not self.lease.replace(command):
+                return self._clipboard_changed()
             keys = _PASTE if self.lease else ()
             if not self._allowed():
                 return self.cancel()
         else:
             keys = _ENTER
-        events = _events([(vk, 0, 0) for vk in keys]) if keys else _unicode(self.command)
-        if self.lease and not self.lease.current():
-            return self._end("剪贴板已变化或正在使用，已停止。请检查聊天框", "clipboard_changed")
-        if (not self.active() or win.foreground_window() != self.request.target[0] or busy()
+        events = _events([(vk, 0, 0) for vk in keys]) if keys else _unicode(command)
+        if ((self.lease is not None and not self.lease.current())
+                or (self.lease is None and self._sequence != _clipboard_sequence())):
+            return self._clipboard_changed()
+        if (not self.active() or monotonic() >= self.request.deadline
+                or win.foreground_window() != self.request.target[0] or busy()
                 or not game_focus(self.request.target[0])):
             return self.cancel()
         # A partial write may already have changed the game. Never retry it.
@@ -286,7 +342,8 @@ class Submission:
                 self._releases = tuple((vk, 0, _KEYEVENTF_KEYUP) for vk in reversed(keys[:written]))
             elif written % 2:
                 # An odd count ended with an unmatched Unicode packet.
-                self._releases = ((0, ord(self.command[written // 2]), _KEYEVENTF_UNICODE | _KEYEVENTF_KEYUP),)
+                unit = events[written - 1].payload.keyboard.scan
+                self._releases = ((0, unit, _KEYEVENTF_UNICODE | _KEYEVENTF_KEYUP),)
         finally:
             if stage == "body" and self.lease:
                 # SendInput queues the paste. An immediate cancellation or partial
@@ -303,9 +360,13 @@ class Submission:
         if self.stage == "body":
             self.stage = "send"
             return 260
+        self.index += 1
+        if self.index < len(self.commands):
+            self.stage = "open"
+            return _LINE_GAP_MS
         path = "paste" if self.lease else "keyboard"
-        return self._end("已尝试粘贴并回车，请在己方队聊确认" if self.lease else
-                         "已尝试键盘输入，请在己方队聊确认", path + "_attempted")
+        content = "1 条阵容建议" if self.request.coach else f"{self.index} 行简报"
+        return self._end(f"已尝试输入 {content}，请在己方队聊确认", path + "_attempted")
 
     def cancel(self):
         if self.done:

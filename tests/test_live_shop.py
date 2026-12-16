@@ -22,6 +22,26 @@ def store():
     return DataStore(root, root)
 
 
+def test_both_live_keys_and_chinese_titles_resolve_the_entire_catalog():
+    heroes = store().heroes()
+    for hid, hero in heroes.items():
+        alias = hero["alias"]
+        for key in (f"game_character_displayname_{alias}", f"Character_{alias}_Name"):
+            assert live.live_champion({"rawChampionName": key}, heroes, require_raw=True) == hid
+        assert live.live_champion({"championName": hero["nick"]}, heroes) == hid
+
+
+def test_live_keys_reject_ambiguous_unknown_or_conflicting_identifiers():
+    heroes = store().heroes()
+    row = {"rawChampionName": "Character_Seraphine_Name", "championName": "星籁歌姬"}
+    assert live.live_champion(dict(row, championId=164), heroes) is None
+    for raw in ("Character_Unknown_Name", "Character_Seraphine_Name_tail", "Character__Name"):
+        assert live.live_champion(dict(row, rawChampionName=raw), heroes) is None
+    ambiguous = dict(heroes, extra=heroes["147"])
+    assert live.live_champion(row, ambiguous) is None
+    assert live.live_champion({"championName": "星籁歌姬"}, ambiguous) is None
+
+
 @pytest.fixture
 def snapshot():
     return {"activePlayer": {"riotId": "local#123", "summonerName": "local", "currentGold": 875.5},

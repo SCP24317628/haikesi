@@ -124,15 +124,14 @@ def test_one_user_request_one_team_post(scenario, store, limit, pages):
     assert sum("/messages/" in p for p in f.requests) == 1
     assert not any(p.endswith("/messages") for p in f.requests)
     assert result.roster == f.initial.draft_seats
-    assert len(result.text.splitlines()) == 1 and len(result.text) <= 220
-    assert result.text.startswith("【海克斯选人】胜率/KDA 个人 101 ")
-    short = result.text.split(" | ")
-    assert len(short) == 5
-    for part, name in zip(short, ("1楼奥恩纯牛马", "2楼布隆下等马", "3楼凯特琳中等马",
-                                  "4楼金克丝上等马", "5楼德莱文千里马")):
-        assert name in part
-    assert f"{limit}场60%/2.50 {limit*3//10}胜{limit//2}场 50%" in short[2]
-    assert "前排充足，物理输出偏多 可考虑补充持续魔法伤害" in short[-1]
+    assert len(result.text) <= game.DRAFT_CHAT_LIMIT
+    assert result.text.split("\n") == [
+        "1楼 🐂 纯牛马 | 海斗胜率20% | KDA 5.0",
+        "2楼 🐴 下等马 | 海斗胜率40% | KDA 3.3",
+        "3楼 🐎 中等马 | 海斗胜率60% | KDA 2.5",
+        "4楼 🏇 上等马 | 海斗胜率80% | KDA 2.0",
+        "5楼 🦄 千里马 | 海斗胜率100% | KDA 1.7",
+    ]
     lines = result.detail.splitlines()
     assert len(lines) == 8 and f"最多{limit}场" in lines[0] and "胜率与KDA" in lines[0]
     assert [s[:2] for s in lines[1:6]] == ["1楼", "2楼", "3楼", "4楼", "5楼"]
@@ -155,8 +154,8 @@ def test_swapped_players_go_to_latest_floor_with_their_actual_champion(scenario,
     f.on_read = on_read
     result = f.send(store)
     assert len(f.posts) == 1
-    assert "1楼卡蜜尔千里马 50场100%/1.67 25胜25场 48%" in result.text
-    assert "5楼奥恩纯牛马" in result.text
+    assert result.text.startswith("1楼 🦄 千里马 | 海斗胜率100%")
+    assert result.text.split("\n")[-1].startswith("5楼 🐂 纯牛马 | 海斗胜率20%")
     assert "1楼 🦄 千里马 50场 胜率100.0% KDA1.67 | 卡蜜尔 个人25胜/25场" in result.detail
     assert "5楼 🐂 纯牛马" in result.detail
     assert result.roster[0].hero == "164" and result.roster[0].puuid == "user-4"
@@ -173,12 +172,12 @@ def test_private_missing_and_unpicked_are_not_guessed(scenario, store):
     result = f.send(store)
     assert len(f.posts) == 1
     assert result.text.count("战绩暂缺") == 2
-    assert "3楼凯特琳 战绩暂缺 50%" in result.text
+    assert result.text.split("\n")[1:3] == ["2楼 战绩暂缺", "3楼 战绩暂缺"]
     assert result.detail.count("战绩暂缺") == 2
     assert "3楼 战绩暂缺 | 凯特琳 个人— | 腾讯101胜率49.95%" in result.detail
     assert all("user-2" not in p and "/502" not in p for p in f.requests)
     assert "/lol-summoner/v1/summoners/503" in f.requests
-    assert "5楼待选英雄千里马" in result.text and "待选英雄" in result.detail
+    assert "5楼 🦄 千里马" in result.text and "待选英雄" in result.detail
     assert "阵容尚未确定" in result.detail
     assert "纯牛马" not in result.text + result.detail
 
@@ -247,8 +246,54 @@ def test_no_personal_stats_never_claims_a_loss(scenario, store):
     result = scenario.send(store)
     for text in (result.text, result.detail):
         assert text.count("战绩暂缺") == 5 and "纯牛马" not in text
-    assert "3楼凯特琳 战绩暂缺 50%" in result.text
+    assert result.text == "\n".join(f"{n}楼 战绩暂缺" for n in range(1, 6))
     assert "101胜率" in result.detail and "阵容分析" in result.detail
+
+
+def test_single_record_in_team_is_not_ranked(scenario, store):
+    scenario.private = {0, 1, 3, 4}
+    result = scenario.send(store)
+    assert result.receipt == "retained" and len(scenario.posts) == 1
+    assert result.text.split("\n") == [
+        "1楼 战绩暂缺", "2楼 战绩暂缺",
+        "3楼 未分档 | 海斗胜率60% | KDA 2.5",
+        "4楼 战绩暂缺", "5楼 战绩暂缺",
+    ]
+
+
+@pytest.mark.parametrize("score", ["1946", "暂无"])
+def test_client_rejects_legacy_score_suffix_before_post(scenario, score):
+    titles = ("🦄 千里马", "🏇 上等马", "🐎 中等马", "🐴 下等马", "🐂 纯牛马")
+    legacy = "\n".join(f"{i}楼 {title} | 海斗胜率40% | KDA 3.4 | 海斗综合分{score}"
+                       for i, title in enumerate(titles, 1))
+    assert len(legacy) <= game.DRAFT_CHAT_LIMIT
+    room = scenario.client.draft_conversation()
+    assert room
+    with pytest.raises(game.DraftChanged):
+        scenario.client.post_draft_report(room, legacy, lambda: True)
+    assert not scenario.posts
+
+
+def test_oversized_report_is_never_truncated_or_split(scenario, store, monkeypatch):
+    monkeypatch.setattr(report, "format_lines", lambda rows, limit: "长" * (game.DRAFT_CHAT_LIMIT + 1))
+    with pytest.raises(ValueError, match="过长"):
+        scenario.send(store)
+    assert not scenario.posts
+
+
+@pytest.mark.parametrize("separator,receipt", [("\r\n", "retained"), (" ", "unconfirmed")])
+def test_client_line_endings_affect_verification_but_never_cause_replay(scenario, store, separator, receipt):
+    def on_read(path):
+        if path.endswith("/messages/test-message"):
+            body = scenario.receipt["body"]
+            scenario.receipt["body"] = body.replace("\n", separator)
+    scenario.on_read = on_read
+    result = scenario.send(store)
+    assert len(scenario.posts) == 1
+    assert scenario.posts[0][1]["json"]["body"] == result.text
+    assert result.text.count("\n") == 4 and "\r" not in result.text
+    assert result.receipt == receipt and result.uncertain == (receipt != "retained")
+    assert ("已核对" in result.status) == (receipt == "retained")
 
 
 @pytest.mark.parametrize("status,receipt", [(404, "missing"), (410, "missing"), (500, "unconfirmed")])
@@ -258,7 +303,7 @@ def test_post_accepted_then_single_message_not_confirmed(scenario, store, status
     assert result.uncertain and result.receipt == receipt
     assert len(scenario.posts) == 1 and sum("/messages/" in p for p in scenario.requests) == 1
     assert scenario.posts[0][1]["json"]["body"] == result.text
-    assert "3楼凯特琳中等马" in result.text and "腾讯101胜率49.95%" in result.detail
+    assert "3楼 🐎 中等马" in result.text and "腾讯101胜率49.95%" in result.detail
     assert "已核对" not in result.status
 
 
@@ -327,8 +372,9 @@ def test_valid_display_names_all_heroes(scenario, store):
         text = report.format_report(state, rows, store, 20)
         assert "未知英雄" not in text and "海斗分" in text and len(text) < 600
         compact = report.chat_line(state, rows, store, 20)
-        assert "未知英雄" not in compact and len(compact) <= 220
-        assert len(compact.splitlines()) == 1 and compact.count(" | ") == 4
+        assert store.heroes()[hid]["name"] not in compact and len(compact) <= game.DRAFT_CHAT_LIMIT
+        assert len(compact.split("\n")) == 5
+        assert all(line.endswith("海斗胜率40% | KDA 3.4") for line in compact.split("\n"))
         assert all(title in compact for title in ("千里马", "上等马", "中等马", "下等马", "纯牛马"))
 
 

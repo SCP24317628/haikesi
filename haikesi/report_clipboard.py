@@ -1,4 +1,4 @@
-"""Short, conditional Windows clipboard lease for a single team-chat paste.
+"""One conditional Windows clipboard lease for a single kind of team report.
 
 Call current() immediately before paste and restore() on every exit path.
 The previous plain text stays in movable memory, never in a Python string.
@@ -9,8 +9,9 @@ from contextlib import contextmanager
 import ctypes
 from ctypes import wintypes
 import os
-import re
 import sys
+
+from .report_lines import valid_match_line
 
 
 _UNICODE = 13
@@ -129,8 +130,9 @@ def _backup(api, owner):
 
 
 class _Lease:
-    def __init__(self, api, owner, body):
+    def __init__(self, api, owner, body, validator):
         self._api, self._owner, self._body = api, owner, body
+        self._validator = validator
         self._tag = os.urandom(16)
         self._sequence = None
         self._saved = self._privacy = None
@@ -163,6 +165,38 @@ class _Lease:
             return False
         finally:
             self._api.user.CloseClipboard()
+
+    def replace(self, command: str) -> bool:
+        """Only F6 has subsequent lines. An F8 lease is single-use."""
+        if (self._validator is not valid_match_line or _command_validator(command) is not valid_match_line
+                or self._recovery_only or self._pending_text
+                or not self._sequence or not self._api.user.OpenClipboard(self._owner)):
+            return False
+        user = self._api.user
+        try:
+            if not self._ours():
+                return False
+            body = command.encode("utf-16-le") + b"\0\0"
+            marker = _Block(self._api, self._tag, len(self._tag))
+            report = _Block(self._api, body, len(body))
+            if user.GetClipboardSequenceNumber() != self._sequence or not user.EmptyClipboard():
+                return False
+            # After clearing, any partial publication belongs to this lease.
+            # A failed replacement must never be pasted, even on the next tick.
+            self._recovery_only = True
+            self._body = body
+            try:
+                published = marker.publish(self._api.exclude) and report.publish(_UNICODE)
+            finally:
+                self._sequence = user.GetClipboardSequenceNumber()
+            if not published or not self._sequence:
+                return False
+            self._recovery_only = False
+            return True
+        except (OSError, MemoryError, OverflowError):
+            return False
+        finally:
+            user.CloseClipboard()
 
     def _put_back(self):
         user = self._api.user
@@ -200,12 +234,28 @@ class _Lease:
             user.CloseClipboard()
 
 
+def _command_validator(command):
+    """Check the body budget separately from the mandatory channel prefix."""
+    if not isinstance(command, str) or not command.startswith("/team "):
+        return None
+    line = command[6:]
+    if (not 1 <= len(line) <= 120 or not line.isprintable() or line.startswith("/")
+            or len(line.encode("utf-16-le")) > 240 or len(line.encode("utf-8")) > 235):
+        return None
+    if valid_match_line(line):
+        return valid_match_line
+    from .coach import valid_coach_line
+
+    if valid_coach_line(line):
+        return valid_coach_line
+    return None
+
+
 def open_report(owner_hwnd: int, command: str):
     """Return a temporary lease or None. The owner must be our own stable HWND."""
+    validator = _command_validator(command)
     if (sys.platform != "win32" or type(owner_hwnd) is not int or owner_hwnd <= 0
-            or not isinstance(command, str) or len(command) > 126
-            or not re.fullmatch(r"/team [\u4e00-\u9fffA-Za-z0-9| .%+/]+", command)
-            or re.search(r"/(?!KDA |\d)", command[6:]) or len(command.encode()) > 241):
+            or validator is None):
         return None
     try:
         api = _Win32()
@@ -218,7 +268,7 @@ def open_report(owner_hwnd: int, command: str):
             if not original_sequence:
                 return None
             body = command.encode("utf-16-le") + b"\0\0"
-            lease = _Lease(api, owner_hwnd, body)
+            lease = _Lease(api, owner_hwnd, body, validator)
             lease._saved = _backup(api, owner_hwnd)
             if lease._saved is not None:
                 lease._privacy = _Block(api, _RESTORED, len(_RESTORED))

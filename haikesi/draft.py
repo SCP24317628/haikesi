@@ -1,15 +1,15 @@
-"""Champion-select previews and the explicit team report action. Never changes picks."""
+"""Champion-select previews and local details. Never changes picks."""
 from __future__ import annotations
 
 from html import escape
 
-from PySide6.QtCore import Qt, QSize, QSignalBlocker, Signal
+from PySide6.QtCore import Qt, QSize, QSignalBlocker, QTimer, Signal
 from PySide6.QtGui import QBrush, QColor, QIcon, QTextCharFormat, QTextCursor
 from PySide6.QtWidgets import (QHBoxLayout, QHeaderView, QLabel, QLineEdit, QPushButton, QTextBrowser,
                                QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget)
 
 from .draft_advice import ROLES, bench_order, keystone_hint, lineup, primary_roles
-from .draft_chat import KEY as REPORT_KEY, ready
+from .draft_chat import ready
 from .quickplay import quickplay
 from .hero_search import HeroSearch
 from .pentakill import priority_for, spell_names
@@ -85,25 +85,24 @@ class DraftPanel(QWidget):
         self.report_status.setWordWrap(True)
         self.report_status.setObjectName("muted")
         bar.addWidget(self.report_status, 1)
-        self.report_detail_button = QPushButton("查看简报")
+        self.report_detail_button = QPushButton("查看战绩")
         self.report_detail_button.setObjectName("link")
-        self.report_detail_button.setToolTip("仅在助手内查看详细战绩，不会再发消息")
+        self.report_detail_button.setToolTip("查看己方近期战绩，仅自己可见")
         self.report_detail_button.setCheckable(True)
         self.report_detail_button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.report_detail_button.setCursor(Qt.CursorShape.PointingHandCursor)
         self.report_detail_button.toggled.connect(self._toggle_report_detail)
         self.report_detail_button.hide()
         bar.addWidget(self.report_detail_button)
-        self.report_button = QPushButton("发送到队聊")
-        self.report_button.setObjectName("primary")
-        self.report_button.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.report_button.setToolTip("发送一条战绩简报，己方全队可见。详细版仅在助手内查看。")
+        # Keep the programmatic trigger out of the layout and keyboard focus order.
+        self.report_button = QPushButton(self.report_bar)
+        self.report_button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.report_button.hide()
         self.report_button.clicked.connect(self.report_requested)
-        bar.addWidget(self.report_button)
         outer.addWidget(self.report_bar)
         self._report_detail_key = None
         self.report_detail = QTextBrowser()
-        self.report_detail.setAccessibleName("选人战绩简报详情")
+        self.report_detail.setAccessibleName("选人战绩详情")
         self.report_detail.setOpenLinks(False)
         self.report_detail.setOpenExternalLinks(False)
         self.report_detail.setTextInteractionFlags(Qt.TextInteractionFlag.NoTextInteraction)
@@ -117,6 +116,9 @@ class DraftPanel(QWidget):
         self._report_busy = self._report_ready = False
         self._report_key = None
         self._report_message = ""
+        self._feedback_timer = QTimer(self)
+        self._feedback_timer.setSingleShot(True)
+        self._feedback_timer.timeout.connect(self.report_feedback)
         body = QHBoxLayout()
         outer.addLayout(body, 2)
         left = QVBoxLayout()
@@ -173,6 +175,7 @@ class DraftPanel(QWidget):
         self.report_detail.clear()
         if not (self._report_enabled and self._report_detail_key and text and text.strip()):
             self.report_detail_button.hide()
+            self._sync_report_bar()
             return
         self.report_detail.setPlainText(text)
         document = self.report_detail.document()
@@ -189,10 +192,15 @@ class DraftPanel(QWidget):
         self.report_detail.setMaximumHeight(self.report_detail.fontMetrics().lineSpacing() * document.blockCount() + 26)
         self.report_detail.verticalScrollBar().setValue(0)
         self.report_detail_button.show()
+        self._sync_report_bar()
 
     def _toggle_report_detail(self, expanded):
-        self.report_detail_button.setText("收起简报" if expanded else "查看简报")
+        self.report_detail_button.setText("收起战绩" if expanded else "查看战绩")
         self.report_detail.setVisible(expanded)
+
+    def _sync_report_bar(self):
+        has_content = bool(self._report_message) or not self.report_detail_button.isHidden()
+        self.report_bar.setVisible(self._report_key is not None and self._report_enabled and has_content)
 
     def configure_report(self, enabled, registered, games):
         if not enabled or games != self._report_games:
@@ -207,15 +215,14 @@ class DraftPanel(QWidget):
             if not self._report_busy:
                 self.report_feedback("")
 
-    def report_feedback(self, text, busy=False):
+    def report_feedback(self, text="", busy=False):
+        self._feedback_timer.stop()
         self._report_message, self._report_busy = text, busy
-        self.report_bar.setVisible(self._report_key is not None and self._report_enabled)
         self.report_button.setEnabled(self._report_enabled and self._report_ready and not busy)
-        self.report_button.setText("正在查询…" if busy else "发送到队聊")
-        shortcut = REPORT_KEY if self._report_registered else "快捷键被占用，请点右侧按钮"
-        hint = (f"{shortcut}　近 {self._report_games} 场战绩简报 · 全队可见"
-                if self._report_ready else "正在等待本局选人队聊和己方阵容就绪")
-        self.report_status.setText(text or hint)
+        self.report_status.setText(text)
+        self._sync_report_bar()
+        if text and not busy:
+            self._feedback_timer.start(8000)
 
     def refresh(self, state):
         selecting = bool(state and state.phase == "ChampSelect" and state.is_hex)

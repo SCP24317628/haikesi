@@ -184,7 +184,7 @@ def _check_overlay_reuse():
     box = (600, 400, 900, 450)
     rect = Rect(0, 0, 1920, 1080)
     try:
-        with patch("haikesi.vision.window.set_window_rect") as position, \
+        with patch.object(card, "setGeometry", wraps=card.setGeometry) as position, \
              patch.object(card, "update", wraps=card.update) as update:
             card.present(row, box, rect)
             app.processEvents()

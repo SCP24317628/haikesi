@@ -10,10 +10,11 @@ from .draft_composition import analyze
 from .draft_stats import Stats, labels, method, summarize
 from .game import (DRAFT_CHAT_LIMIT, HEX_QUEUES, DraftChanged, DraftUncertain, GameClient,
                    GameState, _LCUError, report_size_ok)
-from .match_report import _champion
+from .report_lines import format_lines
 from .runtime import percent
 
 KEY = "F6"
+COACH_KEY = "F8"
 HISTORY_QUEUE = 2400  # Official ARAM: Mayhem matchmaking, even in a custom room.
 SAMPLES = (20, 50, 100)
 STALE = "已离开选人或队伍发生变化，未发送简报。"
@@ -92,48 +93,13 @@ def format_report(state: GameState, rows: list[Stats | None], store, limit: int)
 
 
 def chat_line(state, rows, store, limit):
-    """One concise message. Keep hero selection and floor visible even with private records."""
+    """Send one complete report with one line per seat. Keep champion details local."""
     if not ready(state) or len(rows) != len(state.draft_seats) or limit not in SAMPLES:
         raise ValueError("选人数据不完整")
-    heroes, ranks = store.heroes(), store.hero_rank()
-    titles = labels(rows)
-    solo = len(rows) == 1
-    entries = []
-    for n, (seat, stats, title) in enumerate(zip(state.draft_seats, rows, titles), 1):
-        hero = seat.hero
-        try:
-            name = _champion(heroes.get(hero)) if hero else "待选英雄"
-        except ValueError:
-            name = "未知英雄"
-        rate = ranks.get(hero, {}).get("win")
-        grade = "单人不分档" if solo else title.rsplit(" ", 1)[-1]
-        heading = name + " " + grade if solo else f"{n}楼{name}{grade}"
-        recent = "战绩暂缺"
-        record = ""
-        if stats and stats.games:
-            kda = f"{stats.kda:.2f}" if stats.kda <= 999 else "999+"
-            recent = f"{stats.games}场{stats.wins/stats.games:.0%}" + (" KDA" if solo else "/") + kda
-            if hero:
-                won, played = stats.hero_counts(hero)
-                record = ("个人" if solo else "") + (f"{won}胜{played}场" if played else "0场")
-        official = ""
-        if hero and type(rate) in (int, float) and 0 <= rate <= 1:
-            official = "101胜率" + percent(rate) if solo else f"{rate:.0%}"
-        entries.append((heading, recent, record, official))
-    header = "【海克斯选人】"
-    if not solo:
-        header += "胜率/KDA 个人 101 "
-    extra = ""
-    if len(rows) == 5 and all(p.hero for p in state.draft_seats):
-        summary, advice = analyze([p.hero for p in state.draft_seats], store)
-        extra = " " + summary + " " + advice
-    line = header + " | ".join(" ".join(filter(None, row)) for row in entries)
-    # Keep every teammate in the same message, never send a split follow-up.
-    if len(line + extra) <= DRAFT_CHAT_LIMIT:
-        return line + extra
-    if len(line) <= DRAFT_CHAT_LIMIT:
-        return line
-    return "【海克斯选人】胜率/KDA " + " | ".join(f"{name} {recent}" for name, recent, _, _ in entries)
+    body = format_lines(rows, limit)
+    if len(body) > DRAFT_CHAT_LIMIT:
+        raise ValueError("选人简报过长")
+    return body
 
 
 def _one_history(client, seat, queue_id, limit, active):
@@ -156,6 +122,43 @@ def _one_history(client, seat, queue_id, limit, active):
         return None
     return summarize(games, puuid=account, summoner_id=seat.summoner_id,
                      queue_id=queue_id, limit=limit)
+
+
+def send_coach(initial, store, active, *, client_factory=GameClient):
+    """A single manual request. Read the current lineup, never look up players or schedule retries."""
+    from .coach import format_coach
+
+    if not ready(initial) or not active():
+        return Result(WAITING)
+    client = client_factory(initial.game_root)
+    deadline = time.monotonic() + 6
+
+    def current():
+        return active() and time.monotonic() < deadline
+
+    try:
+        latest = client.poll()
+        if not current() or not same_team(initial, latest) or latest.draft_seats != initial.draft_seats:
+            return Result(STALE)
+        room = client.draft_conversation()
+        if not room:
+            return Result(WAITING)
+        try:
+            text = format_coach([s.hero for s in latest.draft_seats], store, draft=True, bench=latest.bench_ids)
+        except ValueError as error:
+            return Result(str(error))
+        receipt = client.post_draft_report(room, text, current, coach=True)
+        if receipt == "retained":
+            return Result("本机队聊已核对到阵容建议", text, receipt=receipt)
+        return Result("未能确认阵容建议是否保留，请查看队聊", text, True, receipt=receipt)
+    except DraftChanged:
+        return Result(STALE)
+    except DraftUncertain:
+        return Result("发送结果不确定，请查看队聊。不会自动重发。", uncertain=True)
+    except _LCUError:
+        return Result("未能发送阵容建议，请稍后再试")
+    finally:
+        client.close()
 
 
 def send_report(initial, store, limit, active, *, client_factory=GameClient):

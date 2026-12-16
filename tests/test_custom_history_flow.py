@@ -111,18 +111,34 @@ def test_official_matching_only_across_pages_in_both_phases(flow, limit):
     ])
     report = flow.draft(limit)
     assert report.uncertain and report.receipt == "unconfirmed"
-    assert report.text == "【海克斯选人】凯特琳 单人不分档 2场50% KDA4.00 个人1胜1场 101胜率49.95%"
+    assert report.text == "1楼 单人不分档 | 海斗胜率50% | KDA 4.0"
     assert "2场 胜率50.0% KDA4.00" in report.detail and "单人不分档" in report.detail
     assert "凯特琳 个人1胜/1场" in report.detail and "腾讯101胜率49.95%" in report.detail
     assert "2楼" not in report.text + report.detail and "阵容分析" not in report.text + report.detail
     brief = flow.prepare(limit)
-    assert brief.text == f"海克斯匹配近{limit}场 胜率/KDA 凯特琳 2场50%/4.00 单人不分档"
+    assert brief.text == "凯特琳 单人不分档 | 海斗胜率50% | KDA 4.0"
     assert "千里马" not in report.text + report.detail and "fixture" not in report.text + report.detail + brief.text
     assert flow.starts == [("ChampSelect", 0), ("ChampSelect", 20), ("InProgress", 0), ("InProgress", 20)]
     flow.post.assert_called_once()
     assert flow.post.call_args.args[0].endswith("/test-draft@champ.example/messages")
     assert flow.post.call_args.kwargs["json"] == {"type": "chat", "body": report.text}
     assert flow.snapshot.call_count == 2
+
+
+def test_scored_history_keeps_score_private_in_both_phases(flow):
+    match = history_game(21, 2400, kda=(2, 1, 4))
+    player = match["participants"][0]
+    player["teamId"] = 100
+    # Equal contributions in a full lobby give the winner a known score of 2575.
+    match["participants"].extend(
+        dict(teamId=100 if i < 5 else 200, stats=dict(player["stats"], win=i < 5))
+        for i in range(1, 10))
+    flow.history.append(match)
+    draft = flow.draft()
+    assert draft.text == "1楼 单人不分档 | 海斗胜率100% | KDA 6.0"
+    assert flow.post.call_args.kwargs["json"]["body"] == draft.text
+    assert "1楼 1场 胜率100.0% KDA6.00 | 凯特琳 个人1胜/1场" in draft.detail
+    assert flow.prepare().text == "凯特琳 单人不分档 | 海斗胜率100% | KDA 6.0"
 
 
 @pytest.mark.parametrize("source", ["other-queues", "empty", "private"])
@@ -133,11 +149,11 @@ def test_unknown_history_is_not_a_loss_or_rank_in_either_phase(flow, source):
         flow.history_status = 403
         flow.history.append(history_game(100, 2400))
     report = flow.draft()
-    assert report.text == "【海克斯选人】凯特琳 单人不分档 战绩暂缺 101胜率49.95%"
+    assert report.text == "1楼 单人不分档 | 战绩暂缺"
     assert "1楼 战绩暂缺" in report.detail and "凯特琳 个人—" in report.detail
     assert "KDA" not in report.text + report.detail and "腾讯101胜率" in report.detail
     brief = flow.prepare()
-    assert brief.text == "海克斯匹配近50场 胜率/KDA 凯特琳 战绩暂缺 单人不分档"
+    assert brief.text == "凯特琳 单人不分档 | 战绩暂缺"
     assert not any(word in report.text + report.detail + brief.text
                    for word in ("千里马", "上等马", "中等马", "下等马", "纯牛马", "个人0场"))
     flow.post.assert_called_once()
@@ -174,13 +190,13 @@ def test_solo_repeated_press_uses_new_selection_and_relevant_history(flow, hero,
     slot = flow.selection["myTeam"][0]
     slot["championId"] = 0
     before = flow.draft()
-    assert before.text == "【海克斯选人】待选英雄 单人不分档 2场50% KDA4.00"
+    assert before.text == "1楼 单人不分档 | 海斗胜率50% | KDA 4.0"
     assert "1楼 2场 胜率50.0% KDA4.00 | 待选英雄" in before.detail
     assert not before.roster[0].hero
     slot["championId"] = hero
     flow.post.assert_called_once()
     after = flow.draft()
-    assert after.text == f"【海克斯选人】{name} 单人不分档 2场50% KDA4.00 个人1胜1场 101胜率{rate}"
+    assert after.text == before.text
     assert f"{name} 个人1胜/1场 | 腾讯101胜率{rate}" in after.detail
     assert after.roster[0].hero == str(hero) and not before.roster[0].hero
     assert "待选英雄" not in after.detail + after.text and name not in before.detail + before.text

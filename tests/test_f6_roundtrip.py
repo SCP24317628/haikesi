@@ -28,14 +28,21 @@ SEATS = (("奥恩", "纯牛马"), ("布隆", "下等马"), ("凯特琳", "中等
          ("金克丝", "上等马"), ("德莱文", "千里马"))
 
 
-def check_line(line, prefix):
-    assert line.startswith(prefix) and line.isprintable()
-    assert not any(token in line for token in ("user-", "must-not-appear", SECRET, "/all"))
-    entries = line.split("|")
-    assert len(entries) == 5
-    for entry, (name, title) in zip(entries, SEATS):
-        assert name in entry and line.count(title) == 1 and title in entry
-    assert "60%/2.50" in entries[2]
+def check_lines(text, *, playing=False, seats=SEATS):
+    assert text.count("\n") == 4
+    icons = ("🐂", "🐴", "🐎", "🏇", "🦄")
+    prefixes = [name if playing else f"{n}楼 {icons[n - 1]}" for n, (name, _) in enumerate(seats, 1)]
+    assert ("楼" in text) != playing
+    assert text.split("\n") == [
+        f"{prefixes[0]} 纯牛马 | 海斗胜率20% | KDA 5.0",
+        f"{prefixes[1]} 下等马 | 海斗胜率40% | KDA 3.3",
+        f"{prefixes[2]} 中等马 | 海斗胜率60% | KDA 2.5",
+        f"{prefixes[3]} 上等马 | 海斗胜率80% | KDA 2.0",
+        f"{prefixes[4]} 千里马 | 海斗胜率100% | KDA 1.7",
+    ]
+    assert not any(token in text for token in ("user-", "must-not-appear", SECRET, "/all"))
+    for name, title in seats:
+        assert (name in text) == playing and text.count(title) == 1
 
 
 class TeamChat:
@@ -65,7 +72,8 @@ class TeamChat:
                 if self.edit is None:
                     self.edit = ""
                 else:
-                    self.messages.append(self.edit)
+                    # KEYEVENTF_UNICODE input arrives as UTF-16 code units.
+                    self.messages.append(self.edit.encode("utf-16-le", "surrogatepass").decode("utf-16-le"))
                     self.edit = None
             elif vk == 86:
                 assert 17 in self.keys.down and self.edit is not None
@@ -110,7 +118,7 @@ class Match:
         url, opts = self.room.posts[0]
         assert url.endswith("/conversations/draft-A@champ-select.pvp.net/messages")
         assert opts["json"]["type"] == "chat"
-        check_line(opts["json"]["body"], "【海克斯选人】胜率/KDA 个人 101 ")
+        check_lines(opts["json"]["body"])
 
     def enter(self):
         self.advance(1000)
@@ -131,8 +139,8 @@ class Match:
         timer.stop()
         timer.timeout.emit()
 
-    def finish(self):
-        for _ in range(6):
+    def finish(self, seats=SEATS):
+        for _ in range(36):
             if self.c.input_job is None:
                 break
             self.step()
@@ -140,8 +148,15 @@ class Match:
         self.advance(600)
         self.c.tick()
         assert not self.c.restore_job and not self.keys.down and self.chat.edit is None
-        assert len(self.chat.messages) == 1
-        check_line(self.chat.messages[0], "/team 海克斯近50场 胜率/KDA ")
+        assert len(self.chat.messages) == 5
+        assert all(s.startswith("/team ") and s.isprintable() for s in self.chat.messages)
+        text = "\n".join(s.removeprefix("/team ") for s in self.chat.messages)
+        check_lines(text, playing=True, seats=seats)
+        if self.room.posts:
+            draft = self.room.posts[0][1]["json"]["body"]
+            for before, after, (name, _) in zip(draft.split("\n"), text.split("\n"), seats, strict=True):
+                # Replace the draft seat and emoji together, preserving title and stats.
+                assert after == name + " " + before.split(" ", 2)[2]
         assert self.chat.clipboard.content() == wide(SECRET)
 
 
@@ -182,6 +197,7 @@ def match(tmp_path, monkeypatch, keys, sim, scenario):
                         lambda *args: send(*args, client_factory=lambda _: scenario.client))
     sim.replace({TEXT: wide(SECRET)})
     receiver = TeamChat(keys, sim)
+    keys.user.GetClipboardSequenceNumber.side_effect = lambda: sim.sequence
     keys.user.SendInput.side_effect = receiver.receive
     store = DataStore(resources() / "tencent", tmp_path / "cache", client=object())
     settings = Settings(tmp_path)
@@ -222,11 +238,24 @@ def test_manual_draft_then_fresh_manual_match_report(match, paste):
     m.press(c.match_key, native_first=not paste)
     m.run("match-report")
     m.finish()
-    assert m.chat.pastes == int(paste)
+    assert m.chat.pastes == 5 * int(paste)
     if not paste:
         assert m.chat.clipboard.content(2) == b"image" and not m.chat.clipboard.writes
     m.press(c.match_key)
-    assert not m.work and len(m.chat.messages) == len(m.room.posts) == 1
+    assert not m.work and len(m.chat.messages) == 5 and len(m.room.posts) == 1
+
+
+def test_late_champion_trade_uses_current_names_but_keeps_each_players_stats(match):
+    m = match
+    m.draft()
+    team = list(m.state.match_seats)
+    team[1], team[2] = replace(team[1], hero=team[2].hero), replace(team[2], hero=team[1].hero)
+    m.state = replace(m.state, match_seats=tuple(team), team_ids=[seat.hero for seat in team])
+    m.client._last = m.state
+    m.enter()
+    m.press(m.c.match_key)
+    m.run("match-report")
+    m.finish((SEATS[0], ("凯特琳", "下等马"), ("布隆", "中等马"), *SEATS[3:]))
 
 
 @pytest.mark.parametrize("status", [None, 204, 500, 403])
@@ -248,7 +277,34 @@ def test_only_confirmed_failure_after_f6_retries_once(match, status):
     m.advance(12000)
     c.tick()
     assert not m.work and c.draft_intent is None
-    assert len(m.chat.messages) == int(status == 403)
+    assert len(m.chat.messages) == 5 * int(status == 403)
+
+
+@pytest.mark.parametrize("action", ["esc", "tab", "copy"])
+def test_interrupt_after_first_seat_stops_all_remaining_lines(match, action):
+    m, c = match, match.c
+    m.enter()
+    m.press(c.match_key)
+    m.run("match-report")
+    # The first Enter-down ran synchronously when the worker finished.
+    for _ in range(5):
+        m.step()
+    first = "/team 奥恩 纯牛马 | 海斗胜率20% | KDA 5.0"
+    assert m.chat.messages == [first] and m.chat.edit is None
+    if action == "copy":
+        m.chat.clipboard.replace({TEXT: wide("新复制的内容")})
+        m.step()
+    else:
+        key = TAB if action == "tab" else 0x1B
+        m.keys.down.add(key)
+        c.poll_guide_keys()
+        m.keys.down.remove(key)
+        c.poll_guide_keys()
+    m.advance(12000)
+    c.tick()
+    assert not c.input_job and not c.match_request and not c.restore_job
+    assert not m.work and m.chat.messages == [first] and m.chat.edit is None
+    assert m.chat.clipboard.content() == wide("新复制的内容" if action == "copy" else SECRET)
 
 
 @pytest.mark.parametrize("when", [

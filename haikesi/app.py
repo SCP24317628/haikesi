@@ -18,6 +18,7 @@ from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QFrame, QLabe
 from . import APP_TITLE, __version__
 from .data import stale, atomic_json
 from .journal import load_json
+from .passive_overlay import PassiveOverlay
 from .presentation import hero_html
 from .theme import HexBackdrop, dark_caption, sigil, poly, halo
 from .lobby import HeroPicker, Lobby, Pages, label, button
@@ -26,7 +27,7 @@ from .stats_page import StatsPage
 from .rankings import AugmentLeaderboard, TopAugments
 from .recommendation import hero_matches, match_label
 from .runtime import percent, data_date
-from .draft_chat import KEY as REPORT_KEY, SAMPLES
+from .draft_chat import KEY as REPORT_KEY, COACH_KEY, SAMPLES
 
 TIER_COLORS = {"S": "#ff7078", "A": "#f6c35d", "B": "#68df9c", "C": "#c3cedd", "D": "#9ba9bb"}
 DETAIL_TITLE = "英雄优选与加点"
@@ -193,8 +194,7 @@ class SettingsDialog(QDialog):
         grid.setContentsMargins(16, 12, 16, 14)
         grid.setVerticalSpacing(12)
         grid.setColumnStretch(0, 1)
-        for i, (title, key) in enumerate((("选人和局内发送战绩简报到己方队聊，全队可见", REPORT_KEY),
-                                           ("查看记分板右侧的本局速览，松开即收起", "按住 Tab"),
+        for i, (title, key) in enumerate((("查看记分板右侧的本局速览，松开即收起", "按住 Tab"),
                                            ("打开游戏商店查看出装", "P"))):
             grid.addWidget(label(title), i, 0)
             grid.addWidget(label(key, "status"), i, 1, Qt.AlignmentFlag.AlignRight)
@@ -231,16 +231,19 @@ class SettingsDialog(QDialog):
                                  lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(settings.path.parent))), "link"))
         form.addLayout(folders)
         report = QWidget()
-        self.tabs.addTab(report, "选人简报")
+        self.tabs.addTab(report, "快捷键")
         report_layout = QVBoxLayout(report)
         report_layout.setContentsMargins(4, 18, 4, 8)
-        report_layout.setSpacing(13)
-        report_layout.addWidget(label("发送队伍战绩简报", "heroName"))
-        enabled = self.controls["report_enabled"] = QCheckBox(
-            f"启用战绩简报　{REPORT_KEY} 发到当前队聊（全队可见）")
+        report_layout.setSpacing(9)
+        enabled = self.controls["report_enabled"] = QCheckBox("启用队聊快捷键 · 发到己方队聊，全队可见")
         enabled.setChecked(opts["report_enabled"])
         report_layout.addWidget(enabled)
-        report_layout.addWidget(label("五人组队时，若有队友的战绩返回较慢，助手会等待，无需重复按键。仅在选人按过 F6 且确认没发出时，开局才自动补发一次。已发出或结果不确定时不会补发。局内可再按 F6 发送。", "muted", True))
+        conflicts = getattr(parent, "shortcut_conflicts", ())
+        if conflicts:
+            report_layout.addWidget(label("、".join(conflicts) + " 已被占用，当前不可用", "note"))
+        report_layout.addWidget(label(f"{REPORT_KEY}　战绩简报", "status"))
+        report_layout.addWidget(label("每人一行，显示称号、海斗胜率和 KDA。选人按楼层列出，局内按英雄名列出，称号只用文字。"
+                                      "只有选人按过且确认没发出，开局才会提示并在 3 秒后补发一次。", "muted", True))
         samples = QHBoxLayout()
         samples.addWidget(label("个人战绩统计范围"))
         self.report_games = QComboBox()
@@ -253,12 +256,14 @@ class SettingsDialog(QDialog):
         samples.addWidget(self.report_games)
         samples.addStretch()
         report_layout.addLayout(samples)
-        report_layout.addWidget(label("队聊内容", "status"))
-        report_layout.addWidget(label("队聊只发一条，详情见「选人搭配」。局内先关闭聊天框，保持游戏在前台。助手可能借用剪贴板发送 /team 简报。请勿操作键盘或剪贴板。按 Esc、切窗或退出助手可中止发送。", "muted", True))
-        report_layout.addWidget(label("千里马　上等马　中等马　下等马　纯牛马", "status"))
-        report_layout.addWidget(label("单人不分档。至少两人有可用战绩才显示称号，按海斗分排序。算不出海斗分时，先比胜率，再比 KDA。", "muted", True))
-        report_layout.addWidget(label("统计范围", "status"))
-        report_layout.addWidget(label("从客户端可见的最近 100 场中，只统计官方海克斯大乱斗匹配战绩。在自定义房间也沿用这份战绩，自定义对局不计入。", "muted", True))
+        report_layout.addWidget(label("按海斗综合分排位，分数不全时先比胜率，再比 KDA。少于两人有战绩时不分档。"
+                                      "统计仅含官方海克斯匹配。", "muted", True))
+        report_layout.addWidget(label(f"{COACH_KEY}　阵容教练", "status"))
+        report_layout.addWidget(label("每按一次发一条到己方队聊。选人时建议补位和备选英雄，局内提示技能配合、进场时机和应对方法。"
+                                      "根据阵容给出建议，不查询个人战绩。", "muted", True))
+        report_layout.addWidget(label("局内请先关闭聊天框，保持游戏在前台", "status"))
+        report_layout.addWidget(label("战绩约 6 秒，教练约 1 秒。期间可能临时使用剪贴板，请勿打字或复制。"
+                                      "按 Esc 停止输入，已发消息无法撤回。", "muted", True))
         report_layout.addStretch()
         actions = QHBoxLayout()
         actions.addStretch()
@@ -676,10 +681,7 @@ class MainWindow(QMainWindow):
         self.data_info.setHtml("".join(parts))
 
     def shortcut_text(self):
-        if getattr(getattr(self, "controller", None), "offline", False):
-            return "离线模式 · 队聊不可用"
-        report = f"{REPORT_KEY} 发队聊" if self.options["report_enabled"] else "队聊简报已关闭"
-        return f"{report}\n按住 Tab 速览 · P 商店"
+        return "按住 Tab 速览 · P 商店"
 
     def show_settings(self):
         if SettingsDialog(self.settings, self).exec():
@@ -755,10 +757,6 @@ class DetailOverlay(QWidget):
     def sync_capture_mask(self):
         from .vision import window as win
         hwnd = int(self.winId())
-        try:
-            ctypes.windll.user32.SetWindowDisplayAffinity(ctypes.c_void_p(hwnd), 0x11)
-        except (AttributeError, OSError):
-            pass
         rect = win.window_rect(hwnd)
         win.set_drawn("details", [rect] if rect and self.isVisible() else [])
 
@@ -780,19 +778,12 @@ class DetailOverlay(QWidget):
         super().hideEvent(event)
 
 
-class CardOverlay(QWidget):
+class CardOverlay(PassiveOverlay):
     """Small click-through badge placed above the recognized card title."""
     def __init__(self, index):
-        flags = (Qt.WindowType.Tool | Qt.WindowType.FramelessWindowHint | Qt.WindowType.WindowStaysOnTopHint |
-                 Qt.WindowType.WindowTransparentForInput | Qt.WindowType.WindowDoesNotAcceptFocus)
-        super().__init__(None, flags)
+        super().__init__(f"card-{index}", f"强化 {index + 1}")
         self.index, self.row = index, {}
         self.options = dict(OPTIONS)
-        self._presented_rect = None
-        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
-        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
-        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
-        self.setWindowTitle(f"海克斯助手 · 强化 {index + 1}")
 
     def present(self, row, box, game_rect):
         from .vision import window as win
@@ -804,32 +795,7 @@ class CardOverlay(QWidget):
         cx = (box[0] + box[2]) / 2
         x = max(game_rect.left, min(game_rect.right - pw, int(cx - pw / 2) + self.options["x"]))
         y = max(game_rect.top + 8, min(game_rect.bottom - ph, int(box[1] - ph - 8 * scale) + self.options["y"]))
-        rect = win.Rect(x, y, pw, ph)
-        visible = self.isVisible()
-        geometry_changed = self._presented_rect != rect
-        if visible and not geometry_changed and not content_changed:
-            return
-        hwnd = int(self.winId())
-        # Exclude our pixels from GDI capture where supported; masks are a fallback.
-        try:
-            ctypes.windll.user32.SetWindowDisplayAffinity(ctypes.c_void_p(hwnd), 0x11)
-        except (AttributeError, OSError):
-            pass
-        if not visible or geometry_changed:
-            win.set_window_rect(hwnd, rect)
-        if not visible:
-            self.show()
-            win.set_window_rect(hwnd, rect)
-        self._presented_rect = rect
-        if not visible or geometry_changed:
-            win.set_drawn(f"card-{self.index}", [rect])
-        if not visible or content_changed:
-            self.update()
-
-    def hideEvent(self, event):
-        from .vision import window as win
-        win.set_drawn(f"card-{self.index}", [])
-        super().hideEvent(event)
+        self._place(win.Rect(x, y, pw, ph), content_changed)
 
     def paintEvent(self, event):
         with QPainter(self) as p:
@@ -978,8 +944,8 @@ class ReportNotice(QLabel):
 
 
 class HotkeyFilter(QAbstractNativeEventFilter):
-    """Only plain F6 may be registered. The game keeps its own Tab and shop keys."""
-    def __init__(self, callback, ident=0x484B, modifiers=0, *, poll_fallback=False):
+    """Each action accepts one fixed, unmodified key. Tab stays with the game."""
+    def __init__(self, callback, ident=0x484B, modifiers=0, *, poll_fallback=False, binding=REPORT_KEY):
         super().__init__()
         self.callback = callback
         self.registered = False
@@ -988,13 +954,14 @@ class HotkeyFilter(QAbstractNativeEventFilter):
         self.poll_fallback = poll_fallback
         self._armed_at = None
         self._tab_held = False
-        self.vk = 0x75  # VK_F6
+        self.binding = binding
+        self.vk = {REPORT_KEY: 0x75, COACH_KEY: 0x77}[binding]
         self.held = False
         self.last_press = float("-inf")
 
     def register(self, key):
         self.unregister()
-        if sys.platform != "win32" or key != REPORT_KEY or self.modifiers:
+        if sys.platform != "win32" or key != self.binding or self.modifiers:
             return False
         self.registered = bool(ctypes.windll.user32.RegisterHotKey(None, self.ident, 0x4000, self.vk))
         if self.registered and self.poll_fallback:

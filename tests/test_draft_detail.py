@@ -32,6 +32,7 @@ def _exercise(app, directory):
     button, detail = panel.report_detail_button, panel.report_detail
 
     def cleared():
+        assert panel.report_bar.isHidden() and panel.report_button.isHidden()
         assert button.isHidden() and not button.isChecked()
         assert detail.isHidden() and not detail.toPlainText()
 
@@ -46,16 +47,27 @@ def _exercise(app, directory):
     report = format_report(state, rows, store, 50)
     panel.refresh(state)
     cleared()
+    panel.report_feedback("正在查询…", busy=True)
+    assert not panel._feedback_timer.isActive() and panel.report_bar.isVisible()
+    panel.report_feedback("已完成")
+    assert panel._feedback_timer.isActive() and panel.report_button.isHidden()
+    panel._feedback_timer.timeout.emit()
+    cleared()
     panel.search.setText("Ashe")
     panel.search.setFocus()
     app.processEvents()
     preview = panel.preview.toPlainText()
     assert panel.preview_id == "22" and panel.search.hasFocus()
     panel.set_report_detail(report)
-    assert button.isVisible() and button.text() == "查看简报" and detail.isHidden()
+    assert button.isVisible() and button.text() == "查看战绩" and detail.isHidden()
+    assert panel.report_button.isHidden() and not panel.report_status.text()
+    assert not panel.report_button.text() and not panel.report_button.toolTip()
     button.click()
     app.processEvents()
-    assert button.text() == "收起简报" and detail.isVisible()
+    assert button.text() == "收起战绩" and detail.isVisible()
+    panel.report_feedback("已完成")
+    panel._feedback_timer.timeout.emit()
+    assert not panel.report_status.text() and button.isVisible() and detail.isVisible()
     assert detail.isReadOnly() and detail.toPlainText() == report
     assert detail.textInteractionFlags() == Qt.TextInteractionFlag.NoTextInteraction
     assert detail.contextMenuPolicy() == Qt.ContextMenuPolicy.NoContextMenu
@@ -72,7 +84,7 @@ def _exercise(app, directory):
     bar.setValue(bar.maximum())
     assert bar.value() == bar.maximum() and not panel.grab().isNull()
     button.click()
-    assert detail.isHidden() and button.text() == "查看简报"
+    assert detail.isHidden() and button.text() == "查看战绩"
     assert panel.preview_id == "22" and panel.search.text() == "Ashe"
     panel.set_report_detail("<b>纯文本</b>")
     assert detail.toPlainText() == "<b>纯文本</b>" and detail.isHidden()

@@ -19,6 +19,8 @@ PLAYER = {"riotId": "local", "championName": "雪原双子",
 @pytest.mark.parametrize("active,players,expect", [
     ("local", [dict(PLAYER, riotId="other"), PLAYER], "20"),
     ("local", [dict(PLAYER, riotId=None, summonerName="local")], "20"),
+    ("local", [dict(PLAYER, rawChampionName="Character_Nunu_Name")], "20"),
+    ("local", [dict(PLAYER, rawChampionName="Character_Nunu_Name", championId=895)], None),
     ("local", [PLAYER, PLAYER], None),
     ("local", [dict(PLAYER, rawChampionName="unrelated_Nunu")], None),
     ("local", [dict(PLAYER, rawChampionName=None)], None),

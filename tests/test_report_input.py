@@ -1,5 +1,6 @@
 """Step-by-step in-game report input against a fake desktop and clipboard only."""
 import ctypes
+from dataclasses import replace
 from itertools import count
 from types import SimpleNamespace
 from unittest.mock import Mock, call
@@ -7,27 +8,47 @@ from unittest.mock import Mock, call
 import pytest
 
 from haikesi import match_chat as chat
+from haikesi.coach import format_coach
+from haikesi.data import DataStore
+from haikesi.draft_stats import Stats
 from haikesi.game import DraftSeat, GameState
+from haikesi.report_lines import format_lines, format_match_lines
+from haikesi.runtime import resources
 
 
 GAME, OWNER = 111, 222
-MESSAGE = ("海克斯近50场 胜率/KDA 凯特琳 千里马 52%/4.75 | 卡蜜尔 上等马 23场35%/3.15 | "
-           "吉格斯 暂无 | 厄运小姐 暂无 | 蒙多医生 暂无")
+TEAM = tuple(DraftSeat(i, hid) for i, hid in enumerate(("51", "164", "115", "21", "36")))
+NAMES = ("凯特琳", "卡蜜尔", "吉格斯", "厄运小姐", "蒙多医生")
+ROWS = [Stats(50, 29-i, 5.1, 3320-i) for i in range(5)]
+MESSAGE = format_match_lines(NAMES[:1], ROWS[:1], 50)
+FULL_REPORT = format_match_lines(NAMES, ROWS, 50)
+ROOT = resources() / "tencent"
+STORE = DataStore(ROOT, ROOT, client=object())
+COACH = format_coach([seat.hero for seat in TEAM], STORE, enemies=["11", "238", "22", "99", "17"])
+OLD_SUMMARY = "阵容分析｜单人前排，物理输出偏多"
+OLD_ADVICE = "团战建议｜前排留控制保护后排，先打最近的目标"
 ENTER = [[(0, 0x1C, 8)], [(0, 0x1C, 10)]]
 PASTE = [[(0, 0x1D, 8), (0, 0x2F, 8)], [(0, 0x2F, 10), (0, 0x1D, 10)]]
 SCAN_TO_VK = {0x1C: 13, 0x1D: 17, 0x2F: 86}
 
 
+def unicode_keys(command):
+    raw = command.encode("utf-16-le")
+    return [(0, int.from_bytes(raw[i:i+2], "little"), flag)
+            for i in range(0, len(raw), 2) for flag in (4, 6)]
+
+
 @pytest.fixture
 def desktop(monkeypatch):
-    team = tuple(DraftSeat(i, hid) for i, hid in enumerate(("51", "164", "115", "21", "36")))
     state = GameState(connected=True, is_hex=True, in_game=True, phase="InProgress",
-                      queue_id=2400, game_id="99", hero_id="51", match_seats=team)
+                      queue_id=3270, game_id="99", hero_id="51", match_seats=TEAM[:1],
+                      custom_game=True)
     req = chat.Request(state, (GAME, 77, "game.exe", 1234), 999., 50)
     d = SimpleNamespace(request=req, target=req.target, foreground=GAME, active=True, keys=set(),
-                        gui=dict(active=GAME, focus=GAME), gui_ok=True, batches=[], accepted=None)
+                        gui=dict(active=GAME, focus=GAME), gui_ok=True, batches=[], accepted=None,
+                        sequence=1000)
     d.lease = Mock()
-    d.lease.current.return_value = d.lease.restore.return_value = True
+    d.lease.current.return_value = d.lease.restore.return_value = d.lease.replace.return_value = True
     d.clipboard = Mock(return_value=d.lease)
 
     def gui_info(thread, ptr):
@@ -60,6 +81,7 @@ def desktop(monkeypatch):
     # Exercise the actual ctypes wrapper with only a simulated user32.
     user = SimpleNamespace(GetAsyncKeyState=lambda vk: 0x8000 if vk in d.keys else 0,
                            SendInput=Mock(side_effect=write),
+                           GetClipboardSequenceNumber=lambda: d.sequence,
                            GetGUIThreadInfo=gui_info)
     monkeypatch.setattr(chat, "ctypes", SimpleNamespace(windll=SimpleNamespace(user32=user),
                                                        POINTER=ctypes.POINTER, c_int=ctypes.c_int,
@@ -69,8 +91,15 @@ def desktop(monkeypatch):
     monkeypatch.setattr(chat, "open_report", d.clipboard)
     monkeypatch.setattr(chat, "game_target", lambda: d.target)
     monkeypatch.setattr(chat.win, "foreground_window", lambda: d.foreground)
-    d.start = lambda message=MESSAGE: chat.submit(req, message, lambda: d.active, OWNER)
+    d.start = lambda message=MESSAGE: chat.submit(d.request, message, lambda: d.active, OWNER)
     return d
+
+
+@pytest.fixture
+def full_team(desktop):
+    state = desktop.request.state
+    state.custom_game, state.queue_id, state.match_seats = False, 2400, TEAM
+    return desktop
 
 
 def advance_to(submission, stage):
@@ -97,7 +126,7 @@ def test_distinct_open_body_and_submit_steps(desktop, path):
     assert s.advance() == 260 and not s.held_vks
     command = "/team " + MESSAGE
     d.clipboard.assert_called_once_with(OWNER, command)
-    body = PASTE if path == "paste" else [[(0, ord(c), flag) for c in command for flag in (4, 6)]]
+    body = PASTE if path == "paste" else [unicode_keys(command)]
     assert d.batches == ENTER + body
     assert s.advance() == 60 and s.held_vks == frozenset({13})
     result = s.advance()
@@ -112,9 +141,7 @@ def test_distinct_open_body_and_submit_steps(desktop, path):
 
 
 def test_single_player_custom_report_still_targets_own_team(desktop):
-    state = desktop.request.state
-    state.match_seats, state.queue_id, state.custom_game = state.match_seats[:1], 3270, True
-    text = "海克斯匹配近20场 胜率/KDA 凯特琳 战绩暂缺"
+    text = format_match_lines(NAMES[:1], [None], 50)
     s = desktop.start(text)
     advance_to(s, "send")
     desktop.clipboard.assert_called_once_with(OWNER, "/team " + text)
@@ -139,12 +166,239 @@ def test_native_edit_gaining_focus_during_clipboard_check_cancels(desktop, stage
 
 
 @pytest.mark.parametrize("bad", ["/all " + MESSAGE, MESSAGE + "\n", MESSAGE + "\0", MESSAGE + "/w x",
-                                 MESSAGE + "|卡莎", MESSAGE.replace("海克斯", "海克斯匹配"),
-                                 MESSAGE.replace("近50场", "近0场")])
+                                 MESSAGE + "|卡莎", MESSAGE + "\r", MESSAGE + "\t", FULL_REPORT])
 def test_validation_precedes_any_input_or_clipboard_access(desktop, bad):
     with pytest.raises(ValueError):
         desktop.start(bad)
     assert not desktop.clipboard.called and not desktop.batches
+
+
+@pytest.mark.parametrize("bad", ["", "/all Hi", "\r", "\n", "\t", "A"*121, "长"*79])
+def test_invalid_last_line_blocks_even_the_first_keypress(full_team, bad):
+    text = FULL_REPORT.rsplit("\n", 1)[0] + "\n" + bad
+    with pytest.raises(ValueError):
+        full_team.start(text)
+    assert not full_team.clipboard.called and not full_team.batches
+
+
+@pytest.mark.parametrize("text", [
+    FULL_REPORT.replace("千里马", "🦄 千里马"),
+    FULL_REPORT.replace("纯牛马", "🐂 纯牛马"),
+    FULL_REPORT + " | 海斗综合分3320",
+    FULL_REPORT + " | 海斗综合分暂无",
+    FULL_REPORT + " | 暂无",
+])
+def test_legacy_match_formats_blocked_before_first_keypress(full_team, text):
+    with pytest.raises(ValueError):
+        full_team.start(text)
+    assert not full_team.clipboard.called and not full_team.batches
+
+
+@pytest.mark.parametrize("size", range(1, 6))
+def test_coach_single_command_independent_of_roster_size(desktop, size):
+    d = desktop
+    d.request.state.match_seats = TEAM[:size]
+    d.request = replace(d.request, coach=True)
+    text = format_coach([seat.hero for seat in TEAM[:size]], STORE)
+    assert text.startswith("团战建议｜") and text.isprintable()
+    assert len(text.encode("utf-16-le")) <= 240 and len(text.encode("utf-8")) <= 235
+    assert d.start(text).commands == ("/team " + text,)
+    assert not d.clipboard.called and not d.batches
+
+
+@pytest.mark.parametrize("coach,text", [
+    (False, COACH),
+    (False, format_lines(ROWS[:2], 50)),
+    (True, format_match_lines(NAMES[:2], ROWS[:2], 50)),
+    (True, format_lines(ROWS[:2], 50)),
+    (True, OLD_SUMMARY),
+    (True, OLD_ADVICE),
+    (True, OLD_SUMMARY + "\n" + OLD_ADVICE),
+    (True, OLD_SUMMARY + "\r\n" + OLD_ADVICE),
+    (True, COACH + "\n" + COACH),
+    (True, format_coach([seat.hero for seat in TEAM], STORE, draft=True)),
+    (True, COACH + "\n/all"),
+    (True, COACH + "\n" + FULL_REPORT.split("\n")[1]),
+    (True, FULL_REPORT.split("\n")[0] + "\n" + COACH),
+    (1, COACH),
+])
+def test_two_player_lobby_rejects_mixed_formats_before_enter(desktop, coach, text):
+    d = desktop
+    d.request.state.match_seats = TEAM[:2]
+    d.request = replace(d.request, coach=coach)
+    with pytest.raises(ValueError):
+        d.start(text)
+    assert not d.clipboard.called and not d.batches
+
+
+def test_automatic_opening_report_cannot_send_coach(full_team):
+    d = full_team
+    d.request = replace(d.request, coach=True, automatic=True)
+    with pytest.raises(ValueError):
+        d.start(COACH)
+    assert not d.clipboard.called and not d.batches
+
+
+@pytest.mark.parametrize("paste", [True, False])
+def test_partial_coach_input_does_not_submit_or_retry(full_team, paste):
+    d = full_team
+    d.request = replace(d.request, coach=True)
+    if not paste:
+        d.clipboard.return_value = None
+    s = d.start(COACH)
+    advance_to(s, "body")
+    d.accepted = 1
+    result = s.advance()
+    expected_release = (0, 0x1D, 10) if paste else (0, ord("/"), 6)
+    assert result.code == "body_incomplete" and result.attempted
+    assert s.advance() is result and s.cancel() is result and s.restore()
+    assert not d.keys and not s.held_vks
+    body = PASTE[0] if paste else unicode_keys("/team " + COACH)
+    assert d.batches == ENTER + [body, [expected_release]]
+    d.lease.replace.assert_not_called()
+    assert d.lease.restore.call_count == int(paste)
+
+
+@pytest.mark.parametrize("coach", [True, False])
+@pytest.mark.parametrize("paste", [True, False])
+def test_independent_team_lines_no_channel_changes_or_retries(full_team, monkeypatch, paste, coach):
+    d = full_team
+    clock = Mock(return_value=100.)
+    monkeypatch.setattr(chat, "monotonic", clock)
+    if not paste:
+        d.clipboard.return_value = None
+    d.request = replace(d.request, coach=coach)
+    text = COACH if coach else FULL_REPORT
+    s = d.start(text)
+    commands = ["/team " + line for line in text.split("\n")]
+    assert len(commands) == (1 if coach else 5)
+    assert all("\r" not in cmd and "\n" not in cmd and "楼" not in cmd for cmd in commands)
+    if not coach:
+        titles = ("千里马", "上等马", "中等马", "下等马", "纯牛马")
+        assert commands == [
+            f"/team {name} {title} | 海斗胜率{58 - i * 2}% | KDA 5.1"
+            for i, (name, title) in enumerate(zip(NAMES, titles, strict=True))
+        ]
+    elapsed = 0
+    for i, command in enumerate(commands):
+        before = len(d.batches)
+        for delay in ([60, 230, 60, 260, 60] if paste else [60, 230, 260, 60]):
+            assert s.advance() == delay
+            elapsed += delay
+            clock.return_value += delay / 1000
+        result = s.advance()
+        body = PASTE if paste else [unicode_keys(command)]
+        assert d.batches[before:] == ENTER + body + ENTER
+        assert not d.keys and not s.held_vks and not d.lease.restore.called
+        if i + 1 < len(commands):
+            assert result == 600 and s.stage == "open"
+            elapsed += result
+            clock.return_value += result / 1000
+    assert elapsed == len(commands) * (670 if paste else 610) + 600 * (len(commands) - 1)
+    assert elapsed < 1000 * chat.INPUT_TIMEOUT
+    assert result.code == ("paste_attempted" if paste else "keyboard_attempted")
+    assert result.attempted
+    if coach:
+        assert result.message == "已尝试输入 1 条阵容建议，请在己方队聊确认"
+    else:
+        assert f"{len(commands)} 行" in result.message
+    assert s.advance() is result and s.cancel() is result
+    d.clipboard.assert_called_once_with(OWNER, commands[0])
+    if paste:
+        assert d.lease.replace.call_args_list == [call(cmd) for cmd in commands[1:]]
+        assert not s.restore()
+        clock.return_value += .5
+    else:
+        assert not d.lease.method_calls
+    assert s.restore() and s.restore()
+    assert d.lease.restore.call_count == int(paste)
+
+
+@pytest.mark.parametrize("coach", [True, False])
+@pytest.mark.parametrize("change", ["foreground", "target", "roster", "tab", "esc", "clipboard"])
+def test_cancel_before_coach_enter_or_between_f6_rows_never_reopens_chat(full_team, change, coach):
+    d = full_team
+    d.request = replace(d.request, coach=coach)
+    s = d.start(COACH if coach else FULL_REPORT)
+    advance_to(s, "send")
+    if not coach:
+        assert s.advance() == 60 and s.advance() == 600
+    if change == "foreground":
+        d.foreground = GAME + 1
+    elif change == "target":
+        d.target = (GAME, 77, "game.exe", 1235)
+    elif change == "roster":
+        d.active = False
+    elif change == "clipboard":
+        d.lease.current.return_value = False
+    else:
+        d.keys.add(0x09 if change == "tab" else 0x1B)
+    result = s.advance()
+    expected = "send_cancelled" if coach else "open_cancelled"
+    assert result.code == ("clipboard_changed" if change == "clipboard" else expected)
+    assert result.attempted and s.advance() is result and s.restore()
+    assert d.batches == ENTER + PASTE + ([] if coach else ENTER)
+    d.lease.replace.assert_not_called()
+    d.lease.restore.assert_called_once_with()
+
+
+def test_second_row_lease_lost_before_paste_stops_permanently(full_team):
+    d = full_team
+    s = d.start(FULL_REPORT)
+    advance_to(s, "send")
+    assert s.advance() == 60 and s.advance() == 600
+    advance_to(s, "body")
+    d.lease.replace.return_value = False
+    result = s.advance()
+    assert result.code == "clipboard_changed" and s.advance() is result and s.restore()
+    assert d.batches == ENTER + PASTE + ENTER + ENTER and not d.keys
+    d.lease.replace.assert_called_once_with("/team " + FULL_REPORT.split("\n")[1])
+    d.lease.restore.assert_called_once_with()
+
+
+@pytest.mark.parametrize("stage", ["before-lease", "during-lease", "before-enter", "between-rows"])
+def test_user_copy_stops_keyboard_path_without_taking_over_clipboard(full_team, stage):
+    d = full_team
+    d.clipboard.return_value = None
+    s = d.start(FULL_REPORT)
+    advance_to(s, "body")
+    if stage == "during-lease":
+        def busy_clipboard(owner, command):
+            d.sequence += 1
+            return None
+        d.clipboard.side_effect = busy_clipboard
+    elif stage in ("before-enter", "between-rows"):
+        assert s.advance() == 260
+        if stage == "between-rows":
+            assert s.advance() == 60 and s.advance() == 600
+    if stage != "during-lease":
+        d.sequence += 1
+    before = list(d.batches)
+    result = s.advance()
+    assert result.code == "clipboard_changed" and s.advance() is result and s.restore()
+    assert d.batches == before and not d.keys
+    assert d.clipboard.call_count == int(stage != "before-lease")
+    assert not d.lease.method_calls
+
+
+def test_packet_encoder_preserves_utf16_surrogate_pairs_without_sending():
+    packets = [e.payload.keyboard for e in chat._unicode("🦄")]
+    assert [(key.scan, key.flags) for key in packets] == [
+        (0xD83E, 4), (0xD83E, 6), (0xDD84, 4), (0xDD84, 6)]
+
+
+@pytest.mark.parametrize("unit", [ord("凯"), ord("马")])
+def test_partial_chinese_input_releases_exact_accepted_utf16_unit(full_team, unit):
+    d = full_team
+    d.clipboard.return_value = None
+    s = d.start(FULL_REPORT)
+    advance_to(s, "body")
+    events = unicode_keys("/team " + FULL_REPORT.split("\n")[0])
+    d.accepted = events.index((0, unit, 4)) + 1
+    result = s.advance()
+    assert result.code == "body_incomplete" and s.advance() is result and s.restore()
+    assert d.batches == ENTER + [events, [(0, unit, 6)]] and not d.keys
+    assert not d.lease.method_calls
 
 
 @pytest.mark.parametrize("stage", ["open", "body", "send"])
@@ -401,8 +655,28 @@ def test_exception_after_successful_keydown_still_releases_keys(desktop, monkeyp
     d = desktop
     s = d.start()
     advance_to(s, "body")
-    monkeypatch.setattr(chat, "monotonic", Mock(side_effect=RuntimeError("simulated")))
+    def clock():
+        if d.keys == {17, 86}:
+            raise RuntimeError("simulated")
+        return 100.
+    monkeypatch.setattr(chat, "monotonic", clock)
     with pytest.raises(RuntimeError):
         s.advance()
     assert not s.held_vks and not d.keys and d.batches == ENTER + PASTE
     assert s.advance().code == "input_error"
+
+
+def test_one_deadline_for_all_rows_even_if_owner_still_active(full_team, monkeypatch):
+    d = full_team
+    clock = Mock(return_value=d.request.deadline - 2.)
+    monkeypatch.setattr(chat, "monotonic", clock)
+    s = d.start(FULL_REPORT)
+    advance_to(s, "send")
+    assert s.advance() == 60 and s.advance() == 600
+    clock.return_value = d.request.deadline
+    result = s.advance()
+    assert result.code == "open_cancelled" and result.attempted
+    assert s.advance() is result and s.restore()
+    assert d.batches == ENTER + PASTE + ENTER and not d.keys
+    d.lease.replace.assert_not_called()
+    d.lease.restore.assert_called_once_with()

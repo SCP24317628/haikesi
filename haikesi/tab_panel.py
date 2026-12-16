@@ -10,7 +10,7 @@ from .shop_overlay import Item, _ShopWindow, shop_rect
 from .tab_data import next_odds, synergies
 from .vision import window as win
 
-_WIDTH = 368
+_WIDTH = 224
 _GOLD, _TEXT, _MUTED, _MINT = "#f2ce89", "#eff6fc", "#a8c1d1", "#81e8ca"
 _TIERS = {
     "silver": ("白银", "#c8dce9", ("#f3fdff", "#7091a3", "#b8cde5")),
@@ -26,9 +26,10 @@ def panel_rect(game: win.Rect, height: int, *, blocked=()) -> win.Rect | None:
         return None
     scale = game.height / 1080
     gap = max(1, round(8 * scale))
-    # Narrow windows need a larger fraction of the width for the scoreboard.
-    left = game.left + round(max(.785 * game.width, .5 * game.width + .507 * game.height))
-    right = game.right - round(20 * scale)
+    # The Mayhem scoreboard includes the augment grid outside the item rows.
+    # Reserve the full half-board (~0.64H) plus a gap before fitting the guide.
+    left = game.left + round(.5 * game.width + .66 * game.height)
+    right = game.right - round(12 * scale)
     top = max(game.top + round(130 * scale), shop.bottom + gap)
     bottom = game.bottom - round(.32 * game.height)
     obstacles = [r for r in blocked if r and r.width > 0 and r.height > 0
@@ -37,7 +38,7 @@ def panel_rect(game: win.Rect, height: int, *, blocked=()) -> win.Rect | None:
     # At any origin each overlapping obstacle puts a limit on the panel scale.
     best = None
     limit = round(_WIDTH * scale)
-    minimum = round(_WIDTH * max(.55, .65 * scale))
+    minimum = max(128, round(_WIDTH * .60 * scale))
     for x in [right, *(r.left - gap for r in obstacles)]:
         for y in [top, *(r.bottom + gap for r in obstacles)]:
             width = min(limit, x - left, (bottom - y) * _WIDTH // height)
@@ -62,6 +63,12 @@ def _lines(value: str, width: int) -> tuple[str, ...]:
     split = 1
     while split < len(value) and metrics.horizontalAdvance(value[:split + 1]) <= width:
         split += 1
+    # Keep short clauses together in the narrow guide, without losing text.
+    comma = value.rfind("，", 0, split) + 1
+    if comma >= 4 and metrics.horizontalAdvance(value[comma:]) <= width:
+        split = comma
+    elif len(value) - split < 4 and split >= 4:
+        split = max(1, len(value) - 5)
     return value[:split], metrics.elidedText(value[split:], Qt.TextElideMode.ElideRight, width)
 
 
@@ -118,11 +125,11 @@ class TabPanel(_ShopWindow):
         pairs = synergies(store, hero_id, picks)[:3]
         self._anchor = pairs[0][0] if pairs and len({a for a, *_ in pairs}) == 1 else None
         self._tip = TIPS.get(self._anchor, "")
-        self._pairs = [(a, b, _lines(reason, 289), label) for a, b, reason, label in pairs]
-        self._height = 68 + (126 if self._best else 73) + (100 if self._odds else 47)
+        self._pairs = [(a, b, _lines(reason, 200), label) for a, b, reason, label in pairs]
+        self._height = 52 + (134 if self._best else 65) + (103 if self._odds else 58)
         if self._pairs:
-            self._height += 47 + (24 if self._tip else 0)
-            self._height += sum(61 + 17 * (len(lines) - 1) for _, _, lines, _ in self._pairs)
+            self._height += 42 + (21 if self._tip else 0)
+            self._height += sum(51 + 16 * (len(lines) - 1) for _, _, lines, _ in self._pairs)
         else:
             self._height += 67
         self._height += 9
@@ -144,9 +151,9 @@ class TabPanel(_ShopWindow):
     def _draw(self, p, text, icon):
         def rule(y):
             p.setPen(QPen(QColor("#335365"), 1))
-            p.drawLine(16, y, 352, y)
+            p.drawLine(12, y, 212, y)
             p.setPen(QPen(QColor("#c4a773"), 1))
-            p.drawLine(16, y, 59, y)
+            p.drawLine(12, y, 49, y)
 
         def badge(value, x, y, width, color):
             p.setPen(QPen(QColor(color), .65))
@@ -174,82 +181,80 @@ class TabPanel(_ShopWindow):
             p.drawRoundedRect(area, 6, 6)
             return color
 
-        icon(self._hero, 16, 34, 41, portrait=True)
-        text(self._hero.name, 68, 33, 124, 19, _TEXT, bold=True)
-        text("本局速览", 196, 34, 83, 14, _MUTED)
-        badge("Tab", 309, 34, 42, _GOLD)
+        icon(self._hero, 12, 26, 32, portrait=True)
+        text(self._hero.name, 52, 25, 105, 17, _TEXT, bold=True)
+        text("本局速览", 159, 26, 53, 12, _MUTED, center=True)
 
-        rule(68)
-        text("英雄优选", 16, 90, 220, 15, _GOLD, bold=True)
-        text("腾讯 101", 292, 90, 61, 13, _MUTED, center=True)
+        rule(52)
+        text("英雄优选", 12, 70, 112, 15, _GOLD, bold=True)
+        text("腾讯 101", 150, 70, 62, 12, _MUTED, center=True)
         for i, aid in enumerate(self._best):
-            x = 16 + i * 112
-            if i:
-                p.setPen(QPen(QColor("#284456"), 1))
-                p.drawLine(x, 113, x, 179)
-            color = augment(aid, x + 35, 110, 42)
-            badge(str(i + 1), x + 26, 147, 18, _GOLD)
-            if aid in self._picks:
-                badge("已选", x + 63, 115, 36, _MINT)
-            text(name(aid), x + 4, 173, 104, 14, color, bold=True, center=True)
+            y = 102 + 32 * i
+            text(str(i + 1), 12, y, 14, 13, _GOLD, bold=True, center=True)
+            color = augment(aid, 31, y - 13, 26)
+            selected = aid in self._picks
+            text(name(aid), 65, y, 106 if selected else 147, 14, color, bold=True)
+            if selected:
+                badge("已选", 176, y, 36, _MINT)
         if not self._best:
-            text("暂无该英雄的优选数据", 16, 118, 336, 13, _MUTED)
+            text("暂无该英雄的优选数据", 12, 99, 200, 13, _MUTED)
 
-        y = 194 if self._best else 141
+        y = 186 if self._best else 117
         rule(y)
         history = self._history
         if history and len(history) == 4:
-            text("常规四轮已发完", 16, y + 23, 210, 15, _GOLD, bold=True)
-            text("4 / 4 轮", 300, y + 23, 52, 13, _MUTED)
+            text("常规四轮已发完", 12, y + 29, 133, 15, _GOLD, bold=True)
+            text("4 / 4 轮", 160, y + 29, 52, 13, _MUTED, center=True)
         elif self._odds:
-            text(f"第 {len(history) + 1} 轮品质概率", 16, y + 23, 151, 15, _GOLD, bold=True)
+            text(f"第 {len(history) + 1} 轮品质概率", 12, y + 20, 124, 15, _GOLD, bold=True)
             if history:
-                note = "已发 " + " → ".join(_TIERS[q][0] for q in history)
-                text(note, 172, y + 23, 180, 13, _MUTED, center=True)
-            x = 16
-            length = 336 - 3 * (sum(rate > 0 for rate in self._odds) - 1)
+                past = [_TIERS[q][0] for q in history]
+                note = "已发 " + past[0] if len(past) == 1 else " → ".join(q[0] for q in past)
+                text(note, 137, y + 20, 75, 12, _MUTED, center=True)
+            x = 12
+            length = 200 - 3 * (sum(rate > 0 for rate in self._odds) - 1)
             for i, ((title, color, rim), rate) in enumerate(zip(_TIERS.values(), self._odds)):
-                col = 16 + i * 112
-                text(title, col, y + 56, 34, 14, color, center=True)
-                text(f"{rate:.1f}%", col + 34, y + 55, 74, 19, color, bold=True, center=True)
+                col = 12 + i * 68
+                text(title, col, y + 44, 64, 13, color, center=True)
+                text(f"{rate:.1f}%", col, y + 66, 64, 17, color, bold=True, center=True)
                 if rate > 0:
                     segment = length * rate / sum(self._odds)
-                    p.fillRect(QRectF(x, y + 77, segment, 6), _gradient(x, y + 77, segment, 0, rim))
+                    p.fillRect(QRectF(x, y + 84, segment, 6), _gradient(x, y + 84, segment, 0, rim))
                     x += segment + 3
         else:
-            text("下轮品质概率", 16, y + 23, 156, 15, _GOLD, bold=True)
+            text("下轮品质概率", 12, y + 18, 200, 15, _GOLD, bold=True)
             note = "尚未识别完整轮次" if history is None else "首轮发放后显示" if not history else "暂无对应数据"
-            text(note, 205, y + 23, 147, 13, _MUTED, center=True)
+            text(note, 12, y + 40, 200, 13, _MUTED)
 
-        y += 100 if self._odds else 47
+        y += 103 if self._odds else 58
         rule(y)
         if not self._pairs:
-            text("强化联动", 16, y + 22, 190, 15, _GOLD, bold=True)
-            text("暂无适合本局的联动资料", 16, y + 50, 336, 13, _MUTED)
+            text("强化联动", 12, y + 21, 200, 15, _GOLD, bold=True)
+            text("暂无适合本局的联动资料", 12, y + 48, 200, 13, _MUTED)
             return
         if self._anchor:
-            augment(self._anchor, 17, y + 13, 26)
-            text(name(self._anchor) + " · 冷门联动", 52, y + 26, 225, 15, _GOLD, bold=True)
-            source = "本局已选" if self._anchor in self._picks else "英雄优选"
-            text(source, 286, y + 26, 66, 13, _MUTED, center=True)
+            augment(self._anchor, 12, y + 10, 24)
+            text(name(self._anchor) + " · 联动", 43, y + 22, 125, 14, _GOLD, bold=True)
+            source = "已选" if self._anchor in self._picks else "优选"
+            text(source, 174, y + 22, 38, 12, _MUTED, center=True)
         else:
-            text("强化联动", 16, y + 26, 220, 15, _GOLD, bold=True)
-        y += 47
+            text("强化联动", 12, y + 22, 200, 15, _GOLD, bold=True)
+        y += 42
         if self._tip:
-            text(self._tip, 16, y + 8, 336, 13, _TEXT)
-            y += 24
+            text(self._tip, 12, y + 7, 200, 13, _TEXT)
+            y += 21
         for i, (a, b, lines, label) in enumerate(self._pairs):
             if i:
                 p.setPen(QPen(QColor("#284456"), 1))
-                p.drawLine(16, y, 352, y)
-            color = augment(b, 17, y + 13, 34)
+                p.drawLine(12, y, 212, y)
+            color = augment(b, 12, y + 6, 23)
             title = name(b) if self._anchor else name(a) + " × " + name(b)
             if b in self._picks:
                 title += " · 已选"
-            width = min(153, 15 + len(label) * 12) if label else 0
-            text(title, 62, y + 19, 281 - width, 14, color, bold=True)
+            width = (94 if "%" in label else 59) if label else 0
+            text(title, 42, y + 17, 165 - width, 14, color, bold=True)
             if label:
-                badge(label, 352 - width, y + 19, width, _MINT if "%" in label else _MUTED)
+                badge(label, 212 - width, y + 17, width, _MINT if "%" in label else _MUTED)
             for index, line in enumerate(lines):
-                text(line, 62, y + 41 + 17 * index, 290, 13, _MUTED)
-            y += 61 + 17 * (len(lines) - 1)
+                text(line, 12, y + 39 + 16 * index, 200, 13, _MUTED)
+            y += 51 + 16 * (len(lines) - 1)

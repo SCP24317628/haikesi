@@ -40,7 +40,8 @@ def test_six_bench_five_players_one_verified_room(red, store, flow, mode):
     assert all(b.rate.endswith("%") for b in badges) and badges[0].mine
     result = red.send(store)
     assert len(red.posts) == 1 and result.receipt == "retained"
-    assert result.valid_count == 5 and "卡莎" in result.text
+    assert result.valid_count == 5 and "卡莎" in result.detail and "卡莎" not in result.text
+    assert len(result.text.split("\n")) == 5
     assert all(label in result.text for label in ("千里马", "上等马", "中等马", "下等马", "纯牛马"))
 
 
@@ -104,7 +105,7 @@ def test_recheck_before_post(red, change):
     else:
         red.game_id = 102
     with pytest.raises(game.DraftChanged):
-        red.client.post_draft_report(room, "【海克斯选人】离线测试", lambda: True)
+        red.client.post_draft_report(room, draft_chat.chat_line(state, [None]*5, None, 50), lambda: True)
     assert not red.posts
 
 

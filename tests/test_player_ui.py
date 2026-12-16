@@ -29,7 +29,7 @@ if __name__ == "__main__":
     from PySide6.QtCore import QEvent, QObject, Qt, QTimer
     from PySide6.QtGui import QInputMethodEvent
     from PySide6.QtTest import QTest
-    from PySide6.QtWidgets import QLabel, QApplication, QWidget
+    from PySide6.QtWidgets import QLabel, QApplication, QCheckBox, QWidget
 
     network = _block_network()
     app = _qt()
@@ -181,8 +181,19 @@ if __name__ == "__main__":
         assert d.preview.grab().toImage() != before
         assert badge_height(d.preview.row, d.preview.options) == 54
         assert badge_height({"skill_key": "Q"}, d.preview.options) == 82
+        d.tabs.setCurrentIndex(2)
+        app.processEvents()
+        labels = [w for w in d.tabs.currentWidget().findChildren(QLabel) if w.isVisible()]
+        assert all(w.height() >= w.heightForWidth(w.width()) for w in labels if w.wordWrap())
+        options = [w for w in d.tabs.currentWidget().findChildren(QCheckBox) if w.isVisible()]
+        shortcuts = " ".join(w.text() for w in labels + options)
+        assert all(t in shortcuts for t in ("F6", "F8", "阵容教练", "按英雄名")) and "F7" not in shortcuts
+        assert "每按一次发一条" in shortcuts and "称号只用文字" in shortcuts
+        assert "另显示海斗综合分" not in shortcuts and "发送两行" not in shortcuts
         d.cancel.click()
         assert read_options(settings) == opts
+
+        general = []
 
         def change_settings():
             d = QApplication.activeModalWidget()
@@ -192,15 +203,17 @@ if __name__ == "__main__":
             d.controls["font"].setValue(115)
             assert not hasattr(d, "hotkey")
             d.tabs.setCurrentIndex(1)
-            info = " ".join(w.text() for w in d.tabs.currentWidget().findChildren(QLabel))
-            assert all(t in info for t in ("F6", "全队可见", "按住 Tab", "松开即收起", "P"))
-            assert not any(t in info for t in ("F7", "Ctrl", "标题小图"))
+            general.extend(w.text() for w in d.tabs.currentWidget().findChildren(QLabel))
             d.save.click()
 
         QTimer.singleShot(0, change_settings)
         view.show_settings()
+        info = " ".join(general)
+        assert all(t in info for t in ("按住 Tab", "松开即收起", "P"))
+        assert not any(t in info for t in ("F6", "F7", "F8", "Ctrl", "标题小图"))
         assert "hotkey" not in settings.values
-        assert not any(t in view.hotkey_hint.text() + c.companion.current.toPlainText() for t in ("F7", "Ctrl"))
+        info = view.hotkey_hint.text() + view.hotkey_hint.toolTip() + c.companion.current.toPlainText()
+        assert not any(t in info for t in ("F6", "F7", "F8", "Ctrl", "队聊", "简报"))
         assert read_options(settings)["font"] == c.cards[0].options["font"] == 115
         help_page = MaintenanceDialog(view, store, home, settings, lambda: False, lambda: None)
         help_page.resize(740, 500)

@@ -14,6 +14,7 @@ from scripts.package_release import test_summary as read_results
 @pytest.mark.parametrize("release,expected", [
     ("2.9.19", (2, 9, 19, 0)), ("3.0.0-rc.1", (2, 65535, 65535, 1)),
     ("3.0.0", (3, 0, 0, 0)), ("3.0.1-rc.2", (3, 0, 0, 2)),
+    ("4.0.0", (4, 0, 0, 0)),
     ("3.1.0-rc.12", (3, 0, 65535, 12)), ("65535.65535.65535", (65535, 65535, 65535, 0)),
 ])
 def test_release_tag_archive_and_windows_version_agree(release, expected):

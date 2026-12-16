@@ -205,6 +205,8 @@ class VisionLoop:
         future, source, last_identity = None, None, None
         failures, retry_at = 0, 0.0
         session, last_sequence = None, None
+        no_frame_since = None
+        initial_wait = restart_after = 1.6
         missing_since = None
         shop_visible = False
 
@@ -221,10 +223,11 @@ class VisionLoop:
                 destiny.clear()
 
         def close_session():
-            nonlocal session, last_sequence
+            nonlocal session, last_sequence, no_frame_since
             invalidate()
             current, session = session, None
             last_sequence = None
+            no_frame_since = None
             if current is not None:
                 try:
                     current.close()
@@ -252,6 +255,7 @@ class VisionLoop:
                     self.publish(self.events.hidden, ctx, None)
                     last_identity = ctx.identity()
                     retry_at = 0
+                    restart_after = initial_wait
                 if time.monotonic() < retry_at:
                     self.stop.wait(.1)
                     continue
@@ -277,13 +281,22 @@ class VisionLoop:
                         session = WindowCapture(supplied.hwnd, max_age=.4)
                     captured = session.get()
                     if captured is None:
-                        invalidate()
-                        self.publish(self.events.hidden, ctx, None)
-                        self.publish_capture_status(ctx, CaptureStatus("CAPTURE_WAITING_FRAMES", False,
-                                                    "窗口采集未返回有效新画面，推荐已隐藏；不会改抓桌面。", target,
-                                                    checked.warnings))
+                        now = time.monotonic()
+                        if no_frame_since is None:
+                            no_frame_since = now
+                            invalidate()
+                            self.publish(self.events.hidden, ctx, None)
+                            self.publish_capture_status(ctx, CaptureStatus("CAPTURE_WAITING_FRAMES", False,
+                                                        "窗口采集未返回有效新画面，推荐已隐藏；不会改抓桌面。", target,
+                                                        checked.warnings))
+                        elif now - no_frame_since >= restart_after:
+                            # WGC can stop delivering without on_closed. Keep polling
+                            # during backoff so a late frame can recover immediately.
+                            close_session()
+                            restart_after = min(5., restart_after * 2)
                         self.stop.wait(.1)
                         continue
+                    no_frame_since = None
                     after = self.probe.inspect(supplied.hwnd, companions=companions)
                     rect = captured.rect
                     geometry = (rect.left, rect.top, rect.width, rect.height)
@@ -307,6 +320,7 @@ class VisionLoop:
                                                     "当前游戏画面为空，已暂时隐藏推荐。若持续出现，可尝试切换为无边框或窗口化模式。", target))
                         self.stop.wait(.1)
                         continue
+                    restart_after = initial_wait
                     self.publish_capture_status(ctx, checked)
                     stage = "ocr"
                     prior_revoked = guard.revoked
@@ -461,6 +475,12 @@ class Controller(QObject):
         # Different IDs keep a delayed champion-select WM_HOTKEY out of the game.
         self.report_key = HotkeyFilter(self.report_hotkey, 0x484E, poll_fallback=True)
         self.match_key = HotkeyFilter(self.send_match_report, 0x4850, poll_fallback=True)
+        self.draft_coach_key = HotkeyFilter(self.draft_coach_hotkey, 0x4851, poll_fallback=True,
+                                            binding=draft_chat.COACH_KEY)
+        self.match_coach_key = HotkeyFilter(lambda: self.send_match_report(coach=True), 0x4852,
+                                            poll_fallback=True, binding=draft_chat.COACH_KEY)
+        self.draft_coach_registered = self.match_coach_registered = False
+        self.draft_coach_cooldown = self.match_coach_cooldown = 0.
         self.draft_registered = False
         self.draft_intent = self.no_replay = self.countdown = None
         self.draft_notice = ReportNotice()
@@ -481,7 +501,7 @@ class Controller(QObject):
         self.guide_timer.timeout.connect(self.poll_guide_keys)
         self.report_request = None
         self.report_cooldown = 0.0
-        self.shortcuts = (self.report_key, self.match_key)
+        self.shortcuts = (self.report_key, self.match_key, self.draft_coach_key, self.match_coach_key)
         for key in self.shortcuts:
             QApplication.instance().installNativeEventFilter(key)
         view.setup_tray(self)
@@ -563,6 +583,7 @@ class Controller(QObject):
         self.shortcut_scope = scope
         self.match_scope, self.match_registered = in_match, False
         self.draft_registered = False
+        self.draft_coach_registered = self.match_coach_registered = False
         if scope != "draft":
             self.draft_notice.hide()
             cancelled = draft_chat.selecting(self.state) and self.draft_intent and not self.draft_intent.failed
@@ -581,31 +602,30 @@ class Controller(QObject):
         self.guide_timer.stop()
         for key in self.shortcuts:
             key.unregister()
-        hint = self.view.shortcut_text()
-        tooltip = "F6 发送战绩简报到己方队聊　按住 Tab 查看本局速览"
+        self.view.shortcut_conflicts = []
         if scope != "game":
             self.detail.hide()
         if scope == "draft":
             registered = self.draft_registered = self.report_key.register(draft_chat.KEY)
+            self.draft_coach_registered = self.draft_coach_key.register(draft_chat.COACH_KEY)
             self.companion.draft.set_report_shortcut(registered)
-            hint = "F6 发队聊 · 全队可见" if registered else "F6 被占用，请点发送按钮"
-            if registered:
+            if registered or self.draft_coach_registered:
                 self.guide_timer.start()
-            else:
-                self.draft_feedback("F6 被占用，请在助手的「选人搭配」点发送到队聊")
+            self.view.shortcut_conflicts = [key for key, ok in (
+                (draft_chat.KEY, registered), (draft_chat.COACH_KEY, self.draft_coach_registered)) if not ok]
         elif scope == "game":
             if in_match:
                 self.match_registered = self.match_key.register(draft_chat.KEY)
+                self.match_coach_registered = self.match_coach_key.register(draft_chat.COACH_KEY)
+                self.view.shortcut_conflicts = [key for key, ok in (
+                    (draft_chat.KEY, self.match_registered), (draft_chat.COACH_KEY, self.match_coach_registered))
+                    if not ok]
                 if not self.match_registered:
-                    self.match_request = None
                     self.report_status.record("hotkey_conflict")
-                    hint = "F6 被占用，局内简报不可用"
-                    tooltip = hint + "。" + tooltip
-                    self.match_feedback(hint, 5000)
             # The scoreboard works independently of the F6 setting or a conflict.
             self.guide_timer.start()
-        self.view.hotkey_hint.setToolTip(tooltip)
-        self.view.hotkey_hint.setText(hint)
+        self.view.hotkey_hint.setToolTip("")
+        self.view.hotkey_hint.setText(self.view.shortcut_text())
 
     def poll_guide_keys(self):
         if self.stop.is_set():
@@ -613,21 +633,23 @@ class Controller(QObject):
         if self.shortcut_scope == "draft":
             if not self.draft_foreground():
                 self.sync_shortcuts()
-            elif self.draft_intent and HotkeyFilter._down(0x1B):
+            elif (self.draft_intent or self.report_request) and HotkeyFilter._down(0x1B):
                 self.draft_intent = self.report_request = None
                 self.draft_feedback("已取消后续简报和开局补发")
             else:
                 self.report_key.poll_guide()
+                self.draft_coach_key.poll_guide()
             return
         if self.shortcut_scope != "game":
             return
         if not self.game_foreground():
             self.sync_shortcuts(False)
             return
-        if self.match_registered:
+        if self.match_registered or self.match_coach_registered:
             enter = 0x0D not in self.report_held_keys() and HotkeyFilter._down(0x0D)
             self.chat_guard.poll(self.state.game_id, enter, HotkeyFilter._down(0x1B))
             self.match_key.poll_guide()
+            self.match_coach_key.poll_guide()
         if self.draft_intent and (self.chat_guard.editing or HotkeyFilter._down(0x1B)):
             self.draft_intent = None
             self.match_feedback("已取消开局补发")
@@ -678,6 +700,10 @@ class Controller(QObject):
         if self.draft_registered and self.shortcut_scope == "draft" and self.draft_foreground():
             self.send_draft_report(hotkey=True)
 
+    def draft_coach_hotkey(self):
+        if self.draft_coach_registered and self.shortcut_scope == "draft" and self.draft_foreground():
+            self.send_draft_report(coach=True)
+
     def draft_feedback(self, message, busy=False):
         self.companion.draft.report_feedback(message, busy)
         self.view.show_notice(message)
@@ -692,7 +718,7 @@ class Controller(QObject):
         if self.draft_intent and not self.draft_intent.observe(state, time.monotonic()):
             if self.draft_intent.request is None and not self.draft_intent.failed and draft_chat.selecting(state):
                 self.report_status.record("draft_changed")
-                self.draft_feedback("选人房间或阵容已变化，请确认后再按 F6")
+                self.draft_feedback("选人房间或阵容已变化，请确认后重试")
             self.draft_intent = None
         self.sync_shortcuts()
         if self.report_request and not draft_chat.same_team(self.report_request, state):
@@ -710,11 +736,13 @@ class Controller(QObject):
                     self.draft_feedback("选人队聊未就绪，开局核实后将补发一次")
                 else:
                     self.draft_intent = None
-                    self.draft_feedback("暂时无法核实本局队伍，未发送。请稍后再按 F6")
+                    self.draft_feedback("暂时无法核实本局队伍，未发送。请稍后重试")
         if not draft_chat.ready(state):
             self.report_cooldown = 0.0
+            self.draft_coach_cooldown = 0.
         if not match_chat.playing(state):
             self.match_cooldown = 0.
+            self.match_coach_cooldown = 0.
         if self.match_request and not match_chat.same_game(self.match_request.state, state):
             self.report_status.record("roster_changed", flush=False)
             self.cancel_report_input()
@@ -737,13 +765,15 @@ class Controller(QObject):
     def match_active(self, request):
         with self.state_lock:
             now = time.monotonic()
-            return (self.match_request is request and self.match_registered and not self.stop.is_set()
+            registered = self.match_coach_registered if request.coach else self.match_registered
+            return (self.match_request is request and registered and not self.stop.is_set()
                     and now < request.deadline and now - self.observed_at <= 2.5
                     and match_chat.same_game(request.state, self.observed_state or self.state)
                     and win.foreground_window() == request.target[0])
 
-    def send_match_report(self, *, automatic=False):
-        if (not self.match_registered or self.offline or not self.view.options["report_enabled"]
+    def send_match_report(self, *, automatic=False, coach=False):
+        registered = self.match_coach_registered if coach else self.match_registered
+        if (not registered or (coach and automatic) or self.offline or not self.view.options["report_enabled"]
                 or self.match_request is not None or self.stop.is_set() or not self.game_foreground()):
             return
         limit = self.view.options["report_games"]
@@ -752,14 +782,15 @@ class Controller(QObject):
             if not intent or not intent.may_submit(self.state, time.monotonic()):
                 return
             limit = intent.limit
-        self.draft_intent = None  # A cancelled or rejected submission is final.
+        if not coach:
+            self.draft_intent = None  # A cancelled or rejected submission is final.
         self.report_status.record("automatic" if automatic else "manual",
                                   seats=len(self.state.match_seats), flush=False)
         if self.restore_job is not None:
             self.report_status.record("restore_pending")
-            self.match_feedback("正在恢复剪贴板，请稍后再按 F6")
+            self.match_feedback("正在恢复剪贴板，请稍后重试")
             return
-        if time.monotonic() < self.match_cooldown:
+        if time.monotonic() < (self.match_coach_cooldown if coach else self.match_cooldown):
             self.report_status.record("cooldown")
             self.match_feedback("刚尝试过发送，10 秒内不会重复操作")
             return
@@ -769,31 +800,35 @@ class Controller(QObject):
             return
         if self.chat_guard.editing:
             self.report_status.record("chat_open")
-            self.match_feedback("聊天框可能仍在编辑，关闭后再按 F6")
+            self.match_feedback("聊天框可能仍在编辑，关闭后重试")
             return
         target = match_chat.game_target()
         if not target:
             self.report_status.record("window_unverified")
-            self.match_feedback("无法核实游戏窗口，请保持游戏在前台再按 F6")
+            self.match_feedback("无法核实游戏窗口，请保持游戏在前台再试")
             return
         if match_chat.busy() or self.last_offer_time or self.last_shop_time:
             self.report_status.record("busy")
-            self.match_feedback("请关闭聊天框、商店和选卡界面，回到游戏主画面再按 F6")
+            self.match_feedback("请关闭聊天框、商店和选卡界面，回到游戏主画面再试")
             return
-        req = match_chat.Request(replace(self.state), target, time.monotonic()+12, limit, automatic)
+        req = match_chat.Request(replace(self.state), target, time.monotonic()+12, limit, automatic, coach)
         with self.state_lock:
             client = self.report_client
             self.match_request = req
         self.report_status.record("query")
         self.match_feedback("选人未发出，正在准备开局补发 · Esc 取消" if automatic else
-                            "F6 已收到，正在核对己方战绩，请勿打字或复制 · Esc 取消", 12000)
+                            "正在核对双方阵容，请勿打字或复制 · Esc 取消" if coach else
+                            "正在核对己方战绩，请勿打字或复制 · Esc 取消", 12000)
 
         def work():
             try:
-                result = match_chat.prepare(req.state, self.store, req.limit, client,
-                                            lambda: self.match_active(req))
+                if coach:
+                    result = match_chat.prepare_coach(req.state, self.store, lambda: self.match_active(req))
+                else:
+                    result = match_chat.prepare(req.state, self.store, req.limit, client,
+                                                lambda: self.match_active(req))
             except Exception:
-                result = draft_chat.Result("本次战绩查询失败，未发送简报")
+                result = draft_chat.Result("未能核对阵容，未发送" if coach else "本次战绩查询失败，未发送简报")
             if not self.stop.is_set():
                 self.events.match_result.emit((req, result))
 
@@ -808,14 +843,15 @@ class Controller(QObject):
                     or self.chat_guard.editing or self.last_shop_time or self.last_offer_time):
                 self.match_request = None
                 self.report_status.record("input_blocked")
-                self.match_feedback("本次补发已取消，可按 F6 手动发送")
+                self.match_feedback("本次补发已取消，可稍后手动发送")
                 return
             # Give the player a full three seconds after the stats are available.
             now = time.monotonic()
+            # A stalled countdown must not start typing long after the warning.
             req = self.match_request = replace(req, deadline=now+5)
             self.countdown = (req, result, now+3)
             self.report_status.record("warning", valid=result.valid_count)
-            self.match_feedback("3 秒后补发至己方队聊，请勿打字或复制 · Esc 取消", 5500)
+            self.match_feedback("3 秒后逐行补发至己方队聊，请勿打字或复制 · Esc 取消", 5500)
             return
         self.finish_match_report(req, result)
 
@@ -862,10 +898,8 @@ class Controller(QObject):
             self.report_status.record("input_blocked")
             self.match_feedback(match_chat.STALE)
             return
-        # A slow but still valid lookup must not leave the chat half-filled.
-        # Retain the original deadline for automatic submissions and warnings.
-        if not req.automatic:
-            req = self.match_request = replace(req, deadline=time.monotonic() + 2)
+        # Once verified, allow the full input interval independently of lookup and countdown.
+        req = self.match_request = replace(req, deadline=time.monotonic() + match_chat.INPUT_TIMEOUT)
         self.report_status.record("prepared", valid=result.valid_count, flush=False)
         try:
             self.input_job = match_chat.submit(req, result.text, lambda: self.input_allowed(req),
@@ -875,6 +909,9 @@ class Controller(QObject):
             self.report_status.record("invalid_format")
             self.match_feedback("简报格式异常，本次未输入")
             return
+        action = "正在发送 1 条阵容建议" if req.coach else f"正在逐行发送{len(req.state.match_seats)} 人简报"
+        self.match_feedback(f"{action}，请勿打字或复制 · Esc 取消",
+                            int((match_chat.INPUT_TIMEOUT + .5) * 1000))
         self.step_report_input()
 
     def input_allowed(self, req):
@@ -898,15 +935,21 @@ class Controller(QObject):
                 self.report_status.record(stage, flush=False)
             self.input_timer.start(step)
             return
-        self.input_job = self.match_request = None
         if step.attempted:
-            self.match_cooldown = time.monotonic() + 10
+            self.start_match_cooldown()
+        self.input_job = self.match_request = None
         self.restore_job = job
         self.report_status.record(step.code, flush=False)
         self.restore_report_text()
         if self.restore_job:
             self.report_status.record("restore_pending")
         self.match_feedback(step.message)
+
+    def start_match_cooldown(self):
+        if self.match_request and self.match_request.coach:
+            self.match_coach_cooldown = time.monotonic() + 10
+        else:
+            self.match_cooldown = time.monotonic() + 10
 
     def cancel_report_input(self):
         if self.input_job is None:
@@ -917,7 +960,7 @@ class Controller(QObject):
         job, self.input_job = self.input_job, None
         outcome = job.cancel()
         if outcome.attempted:
-            self.match_cooldown = time.monotonic() + 10
+            self.start_match_cooldown()
         self.restore_job = job
         self.report_status.record(outcome.code, flush=False)
         self.restore_report_text()
@@ -945,17 +988,43 @@ class Controller(QObject):
         self.draft_rates.sync(self.state, self.companion.draft.ranks,
                               manual=bool(self.settings.get("manual_mode")))
 
-    def send_draft_report(self, *, hotkey=False):
-        """The shortcut and the explicit team-chat button are the only triggers."""
+    def send_draft_report(self, *, hotkey=False, coach=False):
+        """Only the stats binding can create a same-game fallback intent."""
         # A distinct request even when a setting is toggled between two polls.
         state = replace(self.state)
         if (self.offline or not self.view.options["report_enabled"] or self.stop.is_set()
                 or not draft_chat.selecting(state) or self.report_request is not None):
             return
-        if time.monotonic() < self.report_cooldown:
+        if time.monotonic() < (self.draft_coach_cooldown if coach else self.report_cooldown):
             self.draft_feedback("刚尝试过发送，请稍后再发。")
             return
         limit = self.view.options["report_games"]
+        if coach:
+            if not draft_chat.ready(state):
+                self.draft_feedback("请等本局阵容和队聊就绪后再试")
+                return
+            if self.draft_intent and not self.draft_intent.failed:
+                self.draft_feedback("请先等战绩查询结束")
+                return
+            self.report_request = state
+            self.draft_feedback("正在核对当前阵容和备选英雄…", busy=True)
+
+            def coach_active():
+                with self.state_lock:
+                    latest = self.observed_state or self.state
+                    return (not self.stop.is_set() and self.report_request is state
+                            and draft_chat.same_team(state, latest) and latest.draft_seats == state.draft_seats)
+
+            def coach_work():
+                try:
+                    result = draft_chat.send_coach(state, self.store, coach_active)
+                except Exception:
+                    result = draft_chat.Result("无法确认阵容建议发送结果，请查看队聊", uncertain=True)
+                if not self.stop.is_set():
+                    self.events.draft_result.emit((state, result, True))
+
+            threading.Thread(target=coach_work, daemon=True, name="champ-select-report").start()
+            return
         self.report_status.record("draft_key" if hotkey else "draft_button",
                                   seats=len(state.draft_seats), flush=False)
         if self.draft_rates is not None:
@@ -972,9 +1041,9 @@ class Controller(QObject):
                                                             else "draft_wait_seats"),
                                       seats=len(state.draft_seats))
             if self.draft_intent:
-                self.draft_feedback(f"已收到 F6，正在等待本局{wait}就绪…", busy=True)
+                self.draft_feedback(f"正在等待本局{wait}就绪…", busy=True)
             else:
-                self.draft_feedback(f"本局{wait}尚未就绪，请稍后再按 F6")
+                self.draft_feedback(f"本局{wait}尚未就绪，请稍后重试")
             return
         if self.draft_intent:
             self.draft_intent.request = state
@@ -999,8 +1068,16 @@ class Controller(QObject):
         threading.Thread(target=work, daemon=True, name="champ-select-report").start()
 
     def on_draft_report(self, packet):
-        state, result = packet
+        state, result = packet[:2]
         if self.stop.is_set():
+            return
+        if len(packet) == 3 and packet[2] is True:
+            # Never resolve, replace, or create a pending F6 intent from a coach response.
+            if self.report_request is state:
+                self.report_request = None
+                if result.text or result.uncertain:
+                    self.draft_coach_cooldown = time.monotonic() + 5
+                self.draft_feedback(result.status)
             return
         # The last read may finish after the loading screen started. Never
         # treat a pending write as a failure just because the draft UI closed.

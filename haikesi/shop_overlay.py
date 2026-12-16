@@ -1,17 +1,16 @@
 """Click-through shop guides. Regular builds and Destiny choices have separate windows."""
 from __future__ import annotations
 
-import ctypes
 from dataclasses import dataclass
 
 from PySide6.QtCore import Qt, QRectF
-from PySide6.QtGui import (QColor, QFont, QFontMetricsF, QGuiApplication,
+from PySide6.QtGui import (QColor, QFont, QFontMetricsF,
                            QLinearGradient, QPainter, QPainterPath, QPen, QPixmap)
-from PySide6.QtWidgets import QWidget
 
 from .aramhex import destiny_items, metadata as stats_metadata
 from .builds import build_configs
 from .destiny import DESTINY
+from .passive_overlay import PassiveOverlay
 from .shop_advice import ShopAdvisor, canonical
 from .theme import poly
 from .vision import window as win
@@ -80,47 +79,7 @@ def shop_rect(game: win.Rect) -> win.Rect | None:
     return win.Rect(game.left + (game.width - width) // 2, game.top + round(5 * scale), width, height)
 
 
-class _ShopWindow(QWidget):
-    """Position each passive panel in game pixels and mask only its own painted area."""
-
-    def __init__(self, mask, title, parent=None):
-        flags = (Qt.WindowType.Tool | Qt.WindowType.FramelessWindowHint | Qt.WindowType.WindowStaysOnTopHint
-                 | Qt.WindowType.WindowTransparentForInput | Qt.WindowType.WindowDoesNotAcceptFocus)
-        super().__init__(parent, flags)
-        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
-        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
-        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
-        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.setWindowTitle("海克斯助手 · " + title)
-        self._mask = mask
-        self._presented_rect = None
-
-    def _place(self, target, changed):
-        visible = self.isVisible()
-        if not visible or target != self._presented_rect:
-            if QGuiApplication.platformName() == "windows":
-                hwnd = int(self.winId())
-                if not visible:
-                    try:
-                        ctypes.windll.user32.SetWindowDisplayAffinity(ctypes.c_void_p(hwnd), 0x11)
-                    except (AttributeError, OSError):
-                        pass
-                win.set_window_rect(hwnd, target)
-                if not visible:
-                    self.show()
-                    win.set_window_rect(hwnd, target)
-            else:
-                self.setGeometry(target.left, target.top, target.width, target.height)
-                if not visible:
-                    self.show()
-            self._presented_rect = target
-            win.set_drawn(self._mask, [target])
-        if changed or not visible:
-            self.update()
-
-    def hideEvent(self, event):
-        win.set_drawn(self._mask, [])
-        super().hideEvent(event)
+class _ShopWindow(PassiveOverlay):
 
     def paintEvent(self, event):
         with QPainter(self) as p:

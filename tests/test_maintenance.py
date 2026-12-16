@@ -23,6 +23,30 @@ CONTENT = b"test bytes only"
 RELEASE = up.Release("99.12.1", len(CONTENT), hashlib.sha256(CONTENT).hexdigest(), "<b>text</b>")
 
 
+def test_player_facing_docs_and_installer_do_not_show_shortcuts():
+    root = Path(__file__).resolve().parents[1]
+    for path in ("README.md", "INTEGRATION.md", "docs/PRD.md", "docs/TEST_REPORT.md",
+                 "packaging/使用说明.txt", "packaging/Haikesi.iss"):
+        text = (root / path).read_text(encoding="utf-8-sig")
+        for term in ("F6", "F7", "F8", "队聊", "补发", "简报", "全队可见", "/team"):
+            assert term not in text, (path, term)
+
+
+def test_legacy_release_notes_keep_unrelated_changes():
+    notes = ("## 选人和对局\r\n\r\n"
+             "- **F6 发己方队聊简报**。每人一行。\r\n"
+             "- **按住 Tab 看本局速览**。松手收起。已移除 F7 快捷键。\r\n"
+             "- 按 P 看装备。\r\n\r\n"
+             "## F8\r\n两行内容\r\n### 细节\r\n示例\r\n"
+             "## 验收范围\r\n选人测试通过。F6 在模拟队聊中验证。局内消息以游戏实际显示为准。\r\n"
+             "预览已适配高分屏。")
+    assert ui._public_notes(notes) == (
+        "## 选人和对局\n\n- **按住 Tab 看本局速览**。松手收起。\n- 按 P 看装备。\n\n"
+        "## 验收范围\n选人测试通过。\n预览已适配高分屏。")
+    assert not ui._public_notes("按 f8 使用\n按F7查看\n战绩简报")
+    assert ui._public_notes("改进 UTF8 支持") == "改进 UTF8 支持"
+
+
 def metadata():
     return {"draft": False, "prerelease": False, "tag_name": "v99.12.1",
             "html_url": up.HOME + "/tag/v99.12.1",
@@ -45,6 +69,10 @@ def test_version_is_strict(bad):
     ("3.0.0", "3.0.1", True),
     ("3.0.1-rc.1", "3.0.0", False),
     ("3.0.1-rc.1", "3.0.1", True),
+    ("3.0.0", "4.0.0", True),
+    ("3.0.1-rc.5", "4.0.0", True),
+    ("4.0.0", "4.0.0", False),
+    ("4.0.0", "3.0.0", False),
 ])
 def test_stable_update_order_including_local_candidates(monkeypatch, local, remote, newer):
     monkeypatch.setattr(up, "__version__", local)
@@ -322,6 +350,7 @@ def test_offscreen_update_ui(tmp_path):
 
 def run_ui(directory):
     from PySide6.QtWidgets import QApplication, QLabel, QWidget
+
     app = QApplication([])
     parent = QWidget()
     parent.controller = SimpleNamespace(updating=False, builds_busy=False, capture_diagnostic=None)
@@ -334,7 +363,7 @@ def run_ui(directory):
         assert threading.current_thread() is not threading.main_thread()
         calls.append("check")
         assert check_gate.wait(3)
-        return RELEASE
+        return replace(RELEASE, notes=RELEASE.notes + "\n旧版 F6 队聊简报\nF7\nF8")
 
     def download(release, cancel, progress):
         assert threading.current_thread() is not threading.main_thread()
@@ -362,11 +391,13 @@ def run_ui(directory):
         assert d.tabs.tabText(d.tabs.currentIndex()) == "快速上手"
         assert not d._task and not d.output.toPlainText() and d.details.isHidden()
         visible = " ".join(w.text() for w in d.findChildren(QLabel) if w.isVisible())
-        assert all(key in visible for key in ("选英雄", "挑强化", "买装备", "选人和局内发队聊简报", "全队可见",
+        assert all(key in visible for key in ("选英雄", "挑强化", "买装备",
                                              "胜率仅自己可见", "本局速览", "按住", "松开即收起"))
         shortcuts = d.tabs.currentWidget().findChildren(QLabel, "guideKey")
-        assert {label.text() for label in shortcuts} == {"F6", "Tab", "P"}
-        assert not any(word in visible for word in ("Ctrl", "F7", "F11", "候选标题小图"))
+        assert {label.text() for label in shortcuts} == {"Tab", "P"}
+        guide = " ".join(w.text() for w in d.tabs.findChildren(QLabel))
+        assert not any(word in guide for word in ("Ctrl", "F6", "F7", "F8", "F11", "候选标题小图",
+                                                  "队聊", "简报", "全队可见", "补发"))
         assert all(label.isVisible() and label.width() >= label.sizeHint().width() for label in shortcuts)
         assert not any(i.geometry().intersects(j.geometry()) for i in shortcuts for j in shortcuts if i is not j)
         assert not any(word in visible for word in ("Windows", "SHA-256", "GitHub", "权限", "目录", "日志"))
@@ -382,11 +413,10 @@ def run_ui(directory):
     assert all(key in answers for key in ("没认出英雄？", "主窗口「本局强化」", "记为已选", "按住 Tab"))
     offline.tabs.setCurrentIndex(2)
     highlights = " ".join(w.text() for w in offline.findChildren(QLabel) if w.isVisible())
-    assert all(key in highlights for key in ("F6", "只发一条简报", "选人搭配", "关闭聊天框", "请勿打字或复制",
-                                             "只有选人时按过 F6", "确认没发出", "自动补发一次", "3 秒", "Esc",
-                                             "本局速览", "英雄优选", "下轮品质概率", "强化联动", "五杀摇滚", "技能候选卡",
+    assert all(key in highlights for key in ("本局速览", "英雄优选", "下轮品质概率", "强化联动", "五杀摇滚", "技能候选卡",
                                              "持有胜率", "命运之武器", "确认拿到", "短暂显示", "按 P"))
-    assert not any(word in answers + highlights for word in ("最近候选", "打开攻略", "本局攻略", "F7", "Ctrl"))
+    assert not any(word in answers + highlights for word in ("最近候选", "打开攻略", "本局攻略",
+                                                            "都只发一条", "精简版"))
     offline.tabs.setCurrentIndex(3)
     offline.environment.click()
     wait_for(lambda: not offline._task)
@@ -421,6 +451,7 @@ def run_ui(directory):
     details = app.activeModalWidget()
     note = details.findChild(ui.QTextBrowser).toPlainText()
     assert RELEASE.notes in note and RELEASE.number in note
+    assert not any(word in note for word in ("F6", "F7", "F8", "队聊", "简报"))
     assert RELEASE.sha256 not in note and "SHA-256" not in note
     assert d._release.sha256 == RELEASE.sha256
     details.reject()

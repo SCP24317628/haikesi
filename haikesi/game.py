@@ -17,6 +17,9 @@ import psutil
 import requests
 from urllib3.exceptions import InsecureRequestWarning
 
+from .live import live_champion
+from .report_lines import DRAFT_CHAT_LIMIT, valid_lines
+
 HEX_QUEUES = frozenset({2400, 2410, 3270})
 _CURRENT_SUMMONER = "/lol-summoner/v1/current-summoner"
 LCU_ROUTES = frozenset({
@@ -31,7 +34,6 @@ _AUTH_CLIENT_NAMES = frozenset({"leagueclient.exe", "leagueclientux.exe"})
 _ACCOUNT = re.compile(r"[A-Za-z0-9_-]{1,128}")
 _ROOM = re.compile(r"[A-Za-z0-9_~+-][A-Za-z0-9_@.+:~-]{0,255}")
 _MESSAGE_ID = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9_.:~-]{0,127}")
-DRAFT_CHAT_LIMIT = 220
 _CHATS = "/lol-chat/v1/conversations"
 
 
@@ -134,6 +136,11 @@ def _own_chat_message(message, owner, room):
             or (sid and owner.summoner_id and sid != owner.summoner_id)):
         return False
     return bool((puuid and puuid == owner.puuid) or (sid and sid == owner.summoner_id))
+
+
+def _same_report_body(received, body):
+    """The client may return CRLF. A merged, truncated or edited report is unverified."""
+    return isinstance(received, str) and received.replace("\r\n", "\n") == body
 
 
 def _match_id(data):
@@ -322,14 +329,7 @@ def _live_hero(heroes: dict) -> str | None:
                and active in (p.get("riotId"), p.get("summonerName"))]
     if len(matches) != 1:
         return None
-    raw = matches[0].get("rawChampionName")
-    prefix = "game_character_displayname_"
-    if not isinstance(raw, str) or not raw.startswith(prefix):
-        return None
-    alias = raw[len(prefix):].casefold()
-    ids = [hid for hid, hero in heroes.items()
-           if alias and str(hero.get("alias", "")).casefold() == alias]
-    return ids[0] if len(ids) == 1 else None
+    return live_champion(matches[0], heroes, require_raw=True)
 
 
 class LiveHeroResolver:
@@ -859,12 +859,15 @@ class GameClient:
             raise _LCUError("无法确认选人聊天室")
         return room
 
-    def post_draft_report(self, room: str, body: str, active) -> str:
+    def post_draft_report(self, room: str, body: str, active, *, coach=False) -> str:
         """Only a fresh, user-triggered report may write to the current team chat."""
+        from .coach import valid_coach_lines
+
         connection = self._connection
         if (not connection or not isinstance(room, str) or not _ROOM.fullmatch(room)
-                or not isinstance(body, str) or not body.startswith("【海克斯选人】")
-                or len(body) > DRAFT_CHAT_LIMIT or not body.isprintable()
+                or not isinstance(body, str) or len(body) > DRAFT_CHAT_LIMIT
+                or type(coach) is not bool
+                or not (valid_coach_lines(body, draft=True) if coach else valid_lines(body, len(self._last.draft_seats)))
                 or not active() or self.draft_conversation() != room
                 or self._get("/lol-gameflow/v1/gameflow-phase") != "ChampSelect" or not active()):
             raise DraftChanged("选人状态已变化")
@@ -876,6 +879,13 @@ class GameClient:
                 or not active()):
             raise DraftChanged("队伍刚刚发生变化")
         state = self._last
+        if coach:
+            # Ignore a stale bench suggestion even if the five seated heroes have not changed.
+            slots = selection.get("benchChampions")
+            available = {_positive_id(slot.get("championId")) for slot in slots[:30] if isinstance(slot, dict)} \
+                if selection.get("benchEnabled") is not False and isinstance(slots, list) else set()
+            if set(state.bench_ids) != available - {None, ""} or not active():
+                raise DraftChanged("备选英雄已变化")
         if state.draft_flow_id:
             # Recheck both sides of a delayed transition. A new flow ID or
             # expired room must not turn a pending F6 into a cross-game post.
@@ -914,7 +924,8 @@ class GameClient:
         """Read just this POST's own message once. No history or last-message fallback."""
         if (not state.game_id.isdecimal() or not room or _room_id(room) != room
                 or (state.hero_id and owner.hero != state.hero_id)
-                or not _own_chat_message(receipt, owner, room) or receipt.get("body") != body
+                or not _own_chat_message(receipt, owner, room)
+                or not _same_report_body(receipt.get("body"), body)
                 or receipt.get("isDeleted") is True or receipt.get("isRetracted") is True):
             return "unconfirmed"
         mid = receipt.get("id")
@@ -961,7 +972,7 @@ class GameClient:
                     return "unconfirmed"
                 if message.get("isDeleted") is True or message.get("isRetracted") is True:
                     result = "missing"
-                elif message.get("body") == body:
+                elif _same_report_body(message.get("body"), body):
                     result = "retained"
                 else:
                     return "unconfirmed"

@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import os
 import queue
+import re
 import shutil
 import sys
 import tempfile
@@ -49,6 +50,31 @@ _MODELS = ("ch_ppocr_mobile_v2.0_cls_mobile.onnx", "PP-OCRv6_det_small.onnx",
            "PP-OCRv6_rec_small.onnx")
 _PAUSED = "更新已暂停。请等对局或数据更新结束后再试。"
 _REOPEN = "要安装新版，请先退出助手，再直接双击打开。"
+
+
+def _public_notes(notes: str) -> str:
+    """Older release notes can mix shortcut instructions and unrelated changes."""
+    private = re.compile(r"(?<![a-z0-9])F[678](?![a-z0-9])|简报|队聊|补发|全队可见|逐楼发送|"
+                         r"关闭聊天框|局内消息|队友收件|阵容教练|教练建议|/team\b", re.IGNORECASE)
+    kept = []
+    hidden_section = 0
+    for line in notes.splitlines():
+        heading = re.match(r"^(#{1,6})\s", line)
+        if hidden_section and (not heading or len(heading[1]) > hidden_section):
+            continue
+        if heading:
+            hidden_section = len(heading[1]) if private.search(line) else 0
+            if hidden_section:
+                continue
+        if private.search(line):
+            sentences = re.split(r"(?<=[。！？])", line)
+            # Drop any continuation instructions if the whole bullet is about a shortcut.
+            if private.search(sentences[0]):
+                continue
+            line = "".join(part for part in sentences if not private.search(part))
+        if line.strip() or kept and kept[-1].strip():
+            kept.append(line)
+    return "\n".join(kept).strip()
 
 
 def _failure(task, error):
@@ -353,12 +379,11 @@ class MaintenanceDialog(QDialog):
         ):
             steps.addWidget(_card(*item, hero=True), 1)
         page.addLayout(steps, 1)
-        page.addWidget(_label("选人和局内操作", "guideTitle"))
+        page.addWidget(_label("游戏内操作", "guideTitle"))
         keys = QGridLayout()
         keys.setHorizontalSpacing(14)
         keys.setVerticalSpacing(9)
         for index, (key, purpose) in enumerate((
-            ("F6", "选人和局内发队聊简报，全队可见"),
             ("Tab", "按住看记分板，右侧显示本局速览，松开即收起"),
             ("P", "打开游戏商店，查看常规出装和命运首件"),
         )):
@@ -385,10 +410,6 @@ class MaintenanceDialog(QDialog):
 
     def _highlights(self):
         page = self._page("版本亮点")
-        page.addWidget(_label("F6 选人和局内都只发一条简报到己方队聊，详情见「选人搭配」。\n"
-                              "只有选人时按过 F6 且确认没发出，开局才自动补发一次。提前 3 秒提示，按 Esc 可取消。\n"
-                              "局内先关闭聊天框，保持游戏在前台。发送期间请勿打字或复制。",
-                              "guideText", wrap=True))
         for item in (
             ("battle", "本局速览", "按住 Tab 看英雄优选、下轮品质概率和强化联动。右侧空间不足时会缩小或暂时隐藏。"),
             ("book", "五杀摇滚", "技能候选卡直接显示本英雄的持有胜率。开局和 18 级合并统计，无法据此推算出牌概率。"),
@@ -433,7 +454,7 @@ class MaintenanceDialog(QDialog):
         notes = QTextBrowser()
         notes.setOpenLinks(False)
         notes.setPlainText(f"v{release.number}   ·   {release.size / 1024**2:.1f} MB\n"
-                           f"\n{release.notes or '本次发布未附说明。'}")
+                           f"\n{_public_notes(release.notes) or '暂无版本说明。'}")
         layout.addWidget(notes)
         layout.addWidget(_button("返回", dialog.reject))
         dialog.open()

@@ -370,12 +370,19 @@ def diagnostics(report_path: Path | None, screenshot_path: Path | None, verify_f
                         or not all(tip and tip in preview for tip in quickplay("51"))):
                     raise ValueError("选人预览、基石或玩法提示未正常显示")
                 # Exercise the packaged report renderer without a client or a send action.
-                rows = [Stats(50, 30-i, 3.2, 3000-100*i, {h: (3, 5)}) for i, h in enumerate(team)]
+                stats = [(29, 5.1, 3320), (27, 4.1, 2680), (31, 3.8, 2950),
+                         (24, 3.5, 2230), (21, 1.1, 1850)]
+                rows = [Stats(50, wins, kda, score, {h: (3, 5)})
+                        for h, (wins, kda, score) in zip(team, stats, strict=True)]
                 message = format_report(example, rows, store, 50)
                 compact = chat_line(example, rows, store, 50)
-                if (not pages.draft.report_button.isEnabled() or len(message.splitlines()) != 8
-                        or len(compact.splitlines()) != 1 or len(compact) > 220
-                        or not all(t in compact for t in ("千里马", "上等马", "中等马", "下等马", "纯牛马"))
+                if (not pages.draft.report_button.isHidden() or len(message.splitlines()) != 8
+                        or compact.count("\n") != 4 or len(compact.splitlines()) != 5
+                        or "海斗综合分" in compact or compact.count("海斗胜率") != 5
+                        or any(t in compact for t in ("个人", "腾讯101", "阵容", "搭配"))
+                        or not compact.startswith("1楼 🦄 千里马 | 海斗胜率58% | KDA 5.1\n")
+                        or not all(t in row for t, row in zip(("千里马", "中等马", "上等马", "下等马", "纯牛马"),
+                                                               compact.split("\n"), strict=True))
                         or message.count("腾讯101胜率") != 5 or not all(t in message for t in (
                             "千里马", "上等马", "中等马", "下等马", "纯牛马",
                             "凯特琳 个人3胜/5场", "阵容分析", "搭配建议"))):
@@ -385,17 +392,29 @@ def diagnostics(report_path: Path | None, screenshot_path: Path | None, verify_f
                                                     "detail_lines": len(message.splitlines())}
                 # Render the actual pure guide without registering a shortcut,
                 # creating a game connection or relying on captured frames.
-                if "F6" not in pages.draft.report_status.text():
-                    raise ValueError("选人简报快捷键提示异常")
+                if any(key in pages.draft.report_status.text() + view.hotkey_hint.text()
+                       for key in ("F6", "F7", "F8")):
+                    raise ValueError("主窗口出现额外按键提示")
                 from .match_report import format_match_report
+                from .match_chat import team_commands, _events, _ENTER, _PASTE
+                from .coach import format_coach, valid_coach_lines
                 line = format_match_report(example.draft_seats, rows, store, 50)
-                if ("\n" in line or len(line) > 120 or "胜率/KDA" not in line
-                        or not all(t in line for t in ("千里马", "上等马", "中等马", "下等马", "纯牛马"))):
+                expected = [store.heroes()[h]["name"] + " " + row.split(" ", 2)[2]
+                            for h, row in zip(team, compact.split("\n"), strict=True)]
+                if ("楼" in line or "综合分" in line or any(ord(c) > 0xffff for c in line)
+                        or line.split("\n") != expected
+                        or team_commands(line) != tuple("/team " + row for row in expected)):
                     raise ValueError("局内简报离线排版异常")
                 report["checks"]["match_report"] = {"key": "F6", "synthetic": True, "seats": 5,
-                                                    "lines": 1, "sent": False}
+                                                    "lines": len(line.splitlines()), "sent": False,
+                                                    "champion_names": True}
+                draft_hint = format_coach(team, store, draft=True, bench=["54"])
+                fight_hint = format_coach(team, store, enemies=["11", "238", "67", "103", "40"])
+                if (not valid_coach_lines(draft_hint, draft=True) or "墨菲特" not in draft_hint
+                        or "突进" not in fight_hint or team_commands(fight_hint, coach=True) != ("/team " + fight_hint,)):
+                    raise ValueError("阵容建议检查失败")
+                report["checks"]["coach"] = {"synthetic": True, "lines": 1, "sent": False}
                 from dataclasses import replace
-                from .match_chat import team_command, _events, _ENTER, _PASTE
                 # Inspect only the packet layout. No OS input or clipboard calls.
                 keys = (*_ENTER, *_PASTE)
                 events = _events([(k, 0, 0) for k in keys] + [(k, 0, 2) for k in reversed(keys)])
@@ -410,10 +429,11 @@ def diagnostics(report_path: Path | None, screenshot_path: Path | None, verify_f
                 solo_line = chat_line(solo, rows[:1], store, 50)
                 solo_game = format_match_report(solo.draft_seats, rows[:1], store, 50, custom=True)
                 if ("凯特琳 个人3胜/5场" not in solo_draft or "阵容分析" in solo_draft
-                        or "海克斯匹配" not in solo_game or "凯特琳" not in solo_game
+                        or solo_line != "1楼 单人不分档 | 海斗胜率58% | KDA 5.1"
+                        or solo_game != "凯特琳 单人不分档 | 海斗胜率58% | KDA 5.1"
                         or len(solo_line.splitlines()) != 1
                         or not all("单人不分档" in t for t in (solo_draft, solo_line, solo_game))
-                        or team_command(solo_game, custom=True, count=1) != "/team " + solo_game):
+                        or team_commands(solo_game, custom=True, count=1) != ("/team " + solo_game,)):
                     raise ValueError("单人自定义简报离线预览未通过核对")
                 report["checks"]["custom_report"] = {"queue": 3270, "synthetic": True, "seats": 1,
                                                      "sent": False}
@@ -425,7 +445,7 @@ def diagnostics(report_path: Path | None, screenshot_path: Path | None, verify_f
                     guide.present(store, "145", Rect(0, 0, 1920, 1080), ("3081", "1029"), ("gold", "gold"))
                     if (not guide.isVisible() or guide.grab().isNull() or len(guide._best) != 3
                             or not guide._pairs or guide._odds != (26.1, 41.9, 32.0)
-                            or guide._presented_rect.left < 1507):
+                            or guide._presented_rect.left < 1673 or guide._presented_rect.width > 224):
                         raise ValueError("Tab 速览、联动或下一轮品质渲染异常")
                     report["checks"]["guide"] = {"pure": True, "hero": "145", "rendered": True,
                                                 "compact": True, "key": "Tab", "top": 3,
