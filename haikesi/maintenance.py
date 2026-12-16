@@ -49,7 +49,10 @@ CAPTURE = {
 _MODELS = ("ch_ppocr_mobile_v2.0_cls_mobile.onnx", "PP-OCRv6_det_small.onnx",
            "PP-OCRv6_rec_small.onnx")
 _PAUSED = "更新已暂停。请等对局或数据更新结束后再试。"
-_REOPEN = "要安装新版，请先退出助手，再直接双击打开。"
+_MANUAL = "可以正常下载。下载完成后，请手动运行安装包。"
+_UNAVAILABLE = "当前无法使用内置更新，请从项目发布页下载安装包。"
+_NO_FOLDER = "无法使用更新文件夹。"
+_NETWORK = "连接更新服务失败，请检查网络后重试。"
 
 
 def _public_notes(notes: str) -> str:
@@ -88,13 +91,13 @@ def _failure(task, error):
         if text == updater.LOW_HINT:
             return "当前无法安装新版。请用普通账户在本机重新安装助手。"
         if "普通用户权限" in text or "Windows 权限级别" in text:
-            return _REOPEN
+            return _UNAVAILABLE
         if "空间不足" in text:
             return "磁盘空间不足，请清理空间后再下载。"
         if "目录" in text and "网络" not in text:
-            return "无法使用更新文件夹，请用普通账户在本机重新安装助手。"
+            return _NO_FOLDER
         if "网络" in text or "超时" in text or "无法从 GitHub" in text:
-            return "连接更新服务失败，请检查网络后重试。"
+            return _NETWORK
         if "限制访问" in text:
             return "更新服务繁忙，请稍后重试。"
     if task == "check":
@@ -201,7 +204,8 @@ def describe(report):
     if report["install_label_ok"] is False:
         checks.append(("程序更新", "暂时无法安装新版，请用普通账户在本机重新安装助手。"))
     elif not report["update_integrity_ok"]:
-        checks.append(("程序更新", _REOPEN))
+        checks.append(("程序更新", _MANUAL if report.get("process_integrity") == INTEGRITY_NAMES[0x3000]
+                       else _UNAVAILABLE))
     # The row labels and messages are exclusively local strings, never raw report fields.
     return "".join(
         f'<p style="margin:8px 4px 12px"><b style="color:#efd196;font-size:14px">{title}</b>'
@@ -305,9 +309,13 @@ class MaintenanceDialog(QDialog):
         self.store, self.directory, self.settings = store, Path(directory), settings
         self.in_game, self.on_quit, self.offline = in_game, on_quit, offline
         self._jobs = queue.SimpleQueue()
+        self._handoff = threading.Lock()
+        self._pending_download = None
         self._task = None
         self._cancel = threading.Event()
         self._release = self._installer = None
+        self._manual = False
+        self._browser = False
         self._timer = QTimer(self)
         self._timer.setInterval(80)
         self._timer.timeout.connect(self._poll)
@@ -344,6 +352,7 @@ class MaintenanceDialog(QDialog):
             header.addWidget(button)
         layout.addLayout(header)
         self.status = _label("", "guideMessage", wrap=True)
+        self.status.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         self.status.hide()
         layout.addWidget(self.status)
         self.progress = QProgressBar()
@@ -504,17 +513,33 @@ class MaintenanceDialog(QDialog):
             except Exception as exc:
                 events.put((token, "error", _failure(task, exc)))
             else:
-                events.put((token, "done", value))
+                if task != "download":
+                    events.put((token, "done", value))
+                    return
+                # A close or game start can race the worker's final rename.
+                # Exactly one side owns cleanup, even if Qt has stopped polling.
+                with self._handoff:
+                    if not token.is_set():
+                        self._pending_download = value
+                        events.put((token, "done", value))
+                        return
+                updater.discard_download(value)
         threading.Thread(target=run, daemon=True, name="maintenance-" + task).start()
 
     def _reset(self, text, event=None):
         if event:
             self._record(event)
         self._timer.stop()
-        self._cancel.set()
+        with self._handoff:
+            self._cancel.set()
+            pending, self._pending_download = self._pending_download, None
+        if pending:
+            updater.discard_download(pending)
         if self._installer:
             updater.discard_download(self._installer)
         self._task = self._release = self._installer = None
+        self._manual = False
+        self._browser = False
         self.action.setText("检查新版")
         self._message(text)
         self._busy(False)
@@ -533,10 +558,21 @@ class MaintenanceDialog(QDialog):
             if kind == "progress":
                 self.progress.setRange(0, 100)
                 self.progress.setValue(value)
+                self._message(f"正在下载 v{self._release.number}   ·   {value}%" if value < 100
+                              else "下载完成，正在验证安装包…")
                 continue
             task, self._task = self._task, None
             if kind == "error":
-                self._reset(value, "failed" if task in ("check", "download") else None)
+                # Only an explicit click may open the validated release URL. Never
+                # suggest bypassing a rejected package, version or hash check.
+                if task == "download" and value in (_NO_FOLDER, _UNAVAILABLE, _NETWORK):
+                    self._record("failed")
+                    self._browser = True
+                    self.action.setText("浏览器下载")
+                    self._message(value + "可用浏览器下载本版安装包，下载时无需退出助手。")
+                    self._busy(False)
+                    return
+                self._reset(value, "failed" if task in ("check", "download", "folder") else None)
                 return
             if task == "environment":
                 self.output.setHtml(describe(value))
@@ -552,15 +588,33 @@ class MaintenanceDialog(QDialog):
                     self._reset("当前版本无需更新。", "current")
                 else:
                     self._record("found")
-                    self._message(f"发现新版 v{value.number}   ·   {value.size / 1024**2:.1f} MB。下载后会再次请你确认安装。")
+                    self._manual = updater.integrity() == 0x3000
+                    next_step = "下载后可打开文件夹，手动运行安装包。" if self._manual else "下载后会再次请你确认安装。"
+                    self._message(f"发现新版 v{value.number}   ·   {value.size / 1024**2:.1f} MB。{next_step}")
                     self.action.setText("确认下载")
                     self._busy(False)
             elif task == "download":
-                self._installer = value
+                with self._handoff:
+                    self._installer, self._pending_download = self._pending_download, None
                 self._record("verified")
-                self._message("安装包已验证。确认后会退出助手并打开安装向导，绿色版会保留在原处。")
-                self.action.setText("退出并安装")
+                if self._manual:
+                    self._message("安装包已验证。确认后将退出助手并打开文件夹，请双击 Haikesi-Setup.exe 安装。")
+                    self.action.setText("退出并打开文件夹")
+                else:
+                    self._message("安装包已验证。确认后会退出助手并打开安装向导，绿色版会保留在原处。")
+                    self.action.setText("退出并安装")
                 self._busy(False)
+            elif task == "folder":
+                # Only reveal a rechecked directory. An elevated assistant never
+                # launches a downloaded executable, even after confirmation.
+                self._installer = None  # Keep the verified file even if Explorer cannot open.
+                if not QDesktopServices.openUrl(QUrl.fromLocalFile(str(value))):
+                    self._reset("未能打开文件夹，安装包已保留。复制下方路径到资源管理器，退出助手后双击安装包。\n"
+                                + rf"%LOCALAPPDATA%\HaikesiPure\updates\{value.name}", "failed")
+                    return
+                self._record("folder")
+                self.accept()
+                self.on_quit()
             return
 
     def refresh_environment(self):
@@ -590,7 +644,18 @@ class MaintenanceDialog(QDialog):
         if self._blocked():
             self._reset(_PAUSED, "busy")
             return
+        if self._browser and self._release:
+            if QDesktopServices.openUrl(QUrl(self._release.url)):
+                self._reset("已交给浏览器下载。下载完成后，请退出助手并双击 Haikesi-Setup.exe 安装。", "browser")
+            else:
+                self._message("无法打开浏览器。请复制下方链接下载。\n" + self._release.url)
+            return
         if self._installer:
+            if self._manual:
+                path, release = self._installer, self._release
+                self._message("正在再次核对安装包…")
+                self._start("folder", lambda _: updater.manual_install_folder(path, release))
+                return
             try:
                 updater.schedule_install(self._installer, self._release)
             except (updater.UpdateError, OSError) as exc:
@@ -606,8 +671,14 @@ class MaintenanceDialog(QDialog):
             self._message(f"正在下载并验证 v{release.number}…")
 
             def download(token):
+                last = -1
+
                 def progress(done, size):
-                    jobs.put((token, "progress", int(100 * done / size)))
+                    nonlocal last
+                    percent = 100 * done // size
+                    if percent != last:
+                        jobs.put((token, "progress", percent))
+                        last = percent
                 return updater.download(release, token, progress)
             self._start("download", download)
         else:

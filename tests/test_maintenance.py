@@ -153,10 +153,25 @@ def test_download_redirects_and_no_credentials(monkeypatch, destination, allowed
 def fixture_root(tmp_path, monkeypatch):
     root = tmp_path / "updates"
     root.mkdir()
-    monkeypatch.setattr(up, "update_root", lambda: root)
+    monkeypatch.setattr(up, "update_root", lambda *, download_only=False: root)
     monkeypatch.setattr(up, "safe_label", lambda path: True)
     monkeypatch.setattr(up, "_stream", lambda url: [CONTENT[:4], CONTENT[4:]])
     return root
+
+
+def test_active_slow_download_is_not_aborted_at_five_minutes(fixture_root, monkeypatch):
+    clock = SimpleNamespace(now=0)
+    monkeypatch.setattr(up, "time", SimpleNamespace(monotonic=lambda: clock.now))
+    monkeypatch.setattr(up, "_pe_versions", lambda _: [up.version(RELEASE.number) + (0,)] * 2)
+
+    def slow(_):
+        yield CONTENT[:4]
+        clock.now += 301
+        yield CONTENT[4:]
+
+    monkeypatch.setattr(up, "_stream", slow)
+    result = up.download(RELEASE, threading.Event(), Mock())
+    assert result.read_bytes() == CONTENT and clock.now > 300
 
 
 def test_download_validation_and_tamper(fixture_root, monkeypatch):
@@ -228,11 +243,101 @@ def test_failed_download_leaves_no_executable(fixture_root, monkeypatch, mode):
     assert not list(fixture_root.iterdir())
 
 
-@pytest.mark.parametrize("level", [None, 0, 0x1000, 0x3000])
+@pytest.mark.parametrize("level", [None, 0, 0x1000, 0x3000, 0x3001, 0x4000, 0x5000])
 def test_permissions_fail_closed(monkeypatch, level):
     monkeypatch.setattr(up, "integrity", lambda: level)
+    lookup = Mock(side_effect=AssertionError("Rejected callers must not access a user directory"))
+    monkeypatch.setattr(up.ctypes, "WinDLL", lookup, raising=False)
     with pytest.raises(up.UpdateError):
         up.update_root()
+    if level != 0x3000:
+        with pytest.raises(up.UpdateError):
+            up.update_root(download_only=True)
+    lookup.assert_not_called()
+
+
+@pytest.fixture
+def isolated_update_directory(tmp_path, monkeypatch):
+    """Exercise the actual permission gate with a synthetic LocalAppData and no shell access."""
+    def locate(_hwnd, csidl, _token, _flags, buf):
+        assert csidl == 28
+        buf.value = str(tmp_path)
+        return 0
+
+    libraries = {"shell32": SimpleNamespace(SHGetFolderPathW=locate),
+                 "kernel32": SimpleNamespace(GetDriveTypeW=lambda _: 3)}
+    monkeypatch.setattr(up, "ctypes", SimpleNamespace(create_unicode_buffer=up.ctypes.create_unicode_buffer,
+                                                       WinDLL=libraries.__getitem__))
+    monkeypatch.setattr(up, "safe_label", lambda path: path.is_relative_to(tmp_path))
+    monkeypatch.setattr(up, "_stream", lambda url: [CONTENT])
+    forbidden = Mock(side_effect=AssertionError("No helper or installer may start"))
+    monkeypatch.setattr(up.subprocess, "Popen", forbidden)
+    monkeypatch.setattr(up.os, "startfile", forbidden, raising=False)
+    return tmp_path / "HaikesiPure" / "updates"
+
+
+@pytest.mark.parametrize("level", [0x2000, 0x2100, 0x3000])
+def test_download_permission_is_distinct_from_install(isolated_update_directory, monkeypatch, level):
+    monkeypatch.setattr(up, "integrity", lambda: level)
+    assert up.update_root(download_only=True) == isolated_update_directory
+    if level == 0x3000:
+        with pytest.raises(up.UpdateError):
+            up.update_root()
+    else:
+        assert up.update_root() == isolated_update_directory
+
+
+def test_elevated_download_still_rejects_unsafe_directory(isolated_update_directory, monkeypatch):
+    monkeypatch.setattr(up, "integrity", lambda: 0x3000)
+    monkeypatch.setattr(up, "safe_label", lambda path: path != isolated_update_directory)
+    stream = Mock(side_effect=AssertionError("Unsafe directory must abort before downloading"))
+    monkeypatch.setattr(up, "_stream", stream)
+    with pytest.raises(up.UpdateError):
+        up.download(RELEASE, threading.Event(), Mock())
+    stream.assert_not_called()
+    assert not list(isolated_update_directory.glob("setup-*"))
+
+
+def test_elevated_download_verifies_and_discards_without_launch(isolated_update_directory, monkeypatch):
+    import psutil
+
+    monkeypatch.setattr(up, "integrity", lambda: 0x3000)
+    monkeypatch.setattr(up, "sys", SimpleNamespace(frozen=True, executable="test-only.exe"))
+    monkeypatch.setattr(psutil, "pid_exists", Mock(side_effect=AssertionError("No parent-process lookup")))
+    gate = Mock(wraps=up.update_root)
+    monkeypatch.setattr(up, "update_root", gate)
+    pe = Mock(return_value=[up.version(RELEASE.number) + (0,)] * 2)
+    monkeypatch.setattr(up, "_pe_versions", pe)
+    path = up.download(RELEASE, threading.Event(), Mock())
+    gate.assert_called_once_with(download_only=True)
+    assert path.parent.parent == isolated_update_directory and up.FOLDER.fullmatch(path.parent.name)
+    assert path.name == up.SETUP and path.read_bytes() == CONTENT
+    pe.assert_called_once_with(path.parent / "download.part")
+    assert b"ZoneId=3" in Path(str(path) + ":Zone.Identifier").read_bytes()
+    assert up.manual_install_folder(path, RELEASE) == path.parent
+    pe.assert_called_with(path)
+
+    request = json.dumps([os.getppid(), path.parent.name, RELEASE.number, RELEASE.sha256])
+    with pytest.raises(up.UpdateError):
+        up.schedule_install(path, RELEASE)
+    with pytest.raises(up.UpdateError):
+        up._install(request)
+    up.subprocess.Popen.assert_not_called()
+    up.os.startfile.assert_not_called()
+    assert path.read_bytes() == CONTENT
+
+    path.write_bytes(b"x" * len(CONTENT))
+    with pytest.raises(up.UpdateError, match="SHA-256"):
+        up.manual_install_folder(path, RELEASE)
+    gate.reset_mock()
+    up.discard_download(path)
+    gate.assert_called_once_with(download_only=True)
+    assert not path.parent.exists()
+    with pytest.raises(up.UpdateError, match="SHA-256"):
+        up.download(replace(RELEASE, sha256="0" * 64), threading.Event(), Mock())
+    assert not list(isolated_update_directory.iterdir())
+    up.subprocess.Popen.assert_not_called()
+    up.os.startfile.assert_not_called()
 
 
 def test_installer_helper_rechecks_before_interactive_launch(fixture_root, monkeypatch):
@@ -331,7 +436,7 @@ def test_log_preserves_candidate_and_stable_entries(tmp_path):
     ("environment", OSError("secret"), "检测"),
     ("feedback", OSError("secret"), "保存问题报告"),
     ("check", up.UpdateError("GitHub 未提供有效的 SHA-256，已停止更新。"), "稍后再试"),
-    ("download", up.UpdateError("请用普通用户权限重启助手后更新，无需管理员权限。"), "双击打开"),
+    ("download", up.UpdateError("请用普通用户权限重启助手后更新，无需管理员权限。"), "发布页"),
     ("download", up.UpdateError("SHA-256 校验失败，请重新下载。"), "重新下载"),
     ("install", OSError("secret"), "重新检查更新"),
 ])
@@ -420,7 +525,7 @@ def run_ui(directory):
     offline.tabs.setCurrentIndex(3)
     offline.environment.click()
     wait_for(lambda: not offline._task)
-    assert "游戏目录" in offline.output.toPlainText() and "双击打开" in offline.output.toPlainText()
+    assert "游戏目录" in offline.output.toPlainText() and "手动运行安装包" in offline.output.toPlainText()
     assert all(word not in offline.output.toPlainText() for word in ("Windows", "权限", "临时", "内部版本"))
     assert "暂停" not in offline.status.text()
     offline.history.click()
@@ -430,6 +535,7 @@ def run_ui(directory):
     assert list((directory / "feedback").glob("*.zip"))
     assert offline.folder.isVisible() and str(directory) not in offline.status.text()
     offline.close()
+    up.integrity.return_value = 0x2000
     d = dialog(False)
     parent.controller.updating = True
     d.action.click()
@@ -473,12 +579,36 @@ def run_ui(directory):
     wait_for(lambda: not d._task)
     assert "无需更新" in d.status.text() and d.details.isHidden()
     up.check_latest = check
+    ui.QDesktopServices = Mock()
     up.download = Mock(side_effect=up.UpdateError("请用普通用户权限重启助手后更新，无需管理员权限。"))
     d.action.click()
     wait_for(lambda: d.action.text() == "确认下载")
     d.action.click()
     wait_for(lambda: not d._task)
-    assert "双击打开" in d.status.text() and d.action.isEnabled() and not quit_cb.called
+    assert "发布页" in d.status.text() and d.action.isEnabled() and not quit_cb.called
+    assert d.action.text() == "浏览器下载" and not ui.QDesktopServices.openUrl.called
+    d.cancel.click()
+    assert not d._browser and not d._release
+    for error in ("更新目录权限异常，请在普通用户目录重新安装。", "下载超时。", "SHA-256 校验失败。"):
+        ui.QDesktopServices.openUrl.reset_mock()
+        up.download = Mock(side_effect=up.UpdateError(error))
+        d.action.click()
+        wait_for(lambda: d.action.text() == "确认下载")
+        d.action.click()
+        wait_for(lambda: not d._task)
+        assert not ui.QDesktopServices.openUrl.called and not quit_cb.called
+        if "校验" in error:
+            assert not d._browser and "重新下载" in d.status.text()
+        else:
+            assert d._browser and d.action.text() == "浏览器下载"
+            ui.QDesktopServices.openUrl.return_value = False
+            d.action.click()
+            assert RELEASE.url in d.status.text() and not quit_cb.called
+            ui.QDesktopServices.openUrl.return_value = True
+            d.action.click()
+            url, = ui.QDesktopServices.openUrl.call_args.args
+            assert url.toString() == RELEASE.url and not d._browser and not quit_cb.called
+        assert d.action.text() == "检查新版"
     up.download = download
     d.action.click()
     wait_for(lambda: d.action.text() == "确认下载")
@@ -487,6 +617,99 @@ def run_ui(directory):
     d.action.click()
     quit_cb.assert_called_once()
     assert calls[-1] == "install"
+
+    # A high-integrity Explorer starts the assistant elevated even on a double-click.
+    quit_cb.reset_mock()
+    up.integrity.return_value = 0x3000
+    up.schedule_install = Mock(side_effect=AssertionError("must not run an elevated installer"))
+    file = directory / "setup-abc12345" / up.SETUP
+    up.discard_download = Mock()
+    up.manual_install_folder = Mock(return_value=file.parent)
+    ui.QDesktopServices = Mock()
+
+    def found():
+        elevated = dialog(False)
+        elevated.action.click()
+        wait_for(lambda: elevated.action.text() == "确认下载")
+        assert "手动运行安装包" in elevated.status.text()
+        return elevated
+
+    def verified():
+        elevated = found()
+        up.download = Mock(return_value=file)
+        elevated.action.click()
+        wait_for(lambda: elevated.action.text() == "退出并打开文件夹")
+        assert up.download.call_count == 1 and not quit_cb.called
+        assert "已验证" in elevated.status.text() and up.SETUP in elevated.status.text()
+        assert elevated._installer == file and not elevated._pending_download
+        assert elevated.action.width() >= elevated.action.sizeHint().width()
+        assert not elevated.action.geometry().intersects(elevated.cancel.geometry())
+        return elevated
+
+    d = verified()
+    busy.set()
+    d.action.click()
+    busy.clear()
+    up.discard_download.assert_called_once_with(file)
+    assert not up.manual_install_folder.called and not ui.QDesktopServices.openUrl.called
+    assert not quit_cb.called and "暂停" in d.status.text()
+    d.close()
+
+    # Cancellation wins on either side of the worker -> Qt result handoff.
+    for late in (False, True):
+        up.discard_download.reset_mock()
+        d = found()
+        release_worker = threading.Event()
+        started = threading.Event()
+
+        def stop_near_rename(*args):
+            started.set()
+            assert release_worker.wait(3)
+            return file
+
+        up.download = stop_near_rename
+        d.action.click()
+        d._timer.stop()
+        assert started.wait(3)
+        if not late:
+            release_worker.set()
+            wait_for(lambda: d._pending_download == file)
+        d.close()
+        release_worker.set()
+        wait_for(lambda: up.discard_download.called)
+        up.discard_download.assert_called_once_with(file)
+        assert not d._installer and not d._pending_download and not quit_cb.called
+
+    up.discard_download.reset_mock()
+    d = verified()
+    up.manual_install_folder.side_effect = up.UpdateError("SHA-256 校验失败，请重新下载。")
+    d.action.click()
+    wait_for(lambda: not d._task)
+    assert not quit_cb.called and not ui.QDesktopServices.openUrl.called
+    up.discard_download.assert_called_once_with(file)
+    up.manual_install_folder.side_effect = None
+    d.close()
+
+    for success in (False, True):
+        up.discard_download.reset_mock()
+        ui.QDesktopServices.openUrl.reset_mock()
+        ui.QDesktopServices.openUrl.return_value = success
+        d = verified()
+        assert not ui.QDesktopServices.openUrl.called
+        d.action.click()
+        wait_for(lambda: not d._task)
+        url, = ui.QDesktopServices.openUrl.call_args.args
+        assert url.isLocalFile() and Path(url.toLocalFile()) == file.parent
+        assert not up.schedule_install.called and not d._installer
+        if success:
+            quit_cb.assert_called_once()
+            assert not d.isVisible()
+        else:
+            assert not quit_cb.called and d.isVisible()
+            assert "%LOCALAPPDATA%" in d.status.text() and file.parent.name in d.status.text()
+            assert str(directory) not in d.status.text()
+        d.close()
+        assert not up.discard_download.called
     parent.close()
 
 

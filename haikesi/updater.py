@@ -35,6 +35,8 @@ EVENTS = {
     "found": "发现新版本",
     "download": "已确认下载",
     "verified": "安装包哈希与版本校验通过",
+    "folder": "已打开安装包所在文件夹，等待手动安装",
+    "browser": "已请求浏览器下载正式版安装程序",
     "cancel": "更新已取消",
     "busy": "对局或数据任务开始，更新已暂停",
     "failed": "更新失败，未执行安装",
@@ -206,13 +208,14 @@ def safe_label(path):
             kernel.LocalFree(desc)
 
 
-def update_root():
+def update_root(*, download_only=False):
+    """An elevated desktop can save a verified package, never run it through the helper."""
     level = integrity()
     if level is None:
         raise UpdateError("无法确认助手的 Windows 权限级别，已停止安装。")
     if level < 0x2000:
         raise UpdateError(LOW_HINT)
-    if level >= 0x3000:
+    if level >= 0x3000 and not (download_only and level == 0x3000):
         raise UpdateError("请用普通用户权限重启助手后更新，无需管理员权限。")
     buf = ctypes.create_unicode_buffer(32768)
     if ctypes.WinDLL("shell32").SHGetFolderPathW(None, 28, None, 0, buf) != 0 or not buf.value:
@@ -298,7 +301,7 @@ def discard_download(path):
     """Discard only the current unlaunched setup, never earlier user files."""
     try:
         if (path.name != SETUP or not FOLDER.fullmatch(path.parent.name)
-                or path.parent.parent != update_root() or path.resolve() != path
+                or path.parent.parent != update_root(download_only=True) or path.resolve() != path
                 or path.is_symlink() or path.parent.is_junction() or path.stat().st_nlink != 1):
             return
         path.unlink()
@@ -314,13 +317,14 @@ def download(release, cancel, progress):
     if (type(release.size) is not int or not 0 < release.size <= MAX_SIZE
             or not re.fullmatch("[0-9a-f]{64}", release.sha256)):
         raise UpdateError("安装包大小或摘要异常。")
-    root = update_root()
+    root = update_root(download_only=True)
     if shutil.disk_usage(root).free < release.size * 4:
         raise UpdateError("用户目录剩余空间不足，请先释放磁盘空间。")
     folder = Path(tempfile.mkdtemp(prefix="setup-", dir=root))
     target = folder / SETUP
     partial = folder / "download.part"
-    deadline = time.monotonic() + 300
+    # _stream bounds idle reads. A slow but active transfer can take well
+    # over five minutes, so bound it by the verified size, not elapsed time.
     total = 0
     try:
         if folder.resolve() != folder or not safe_label(folder):
@@ -329,8 +333,8 @@ def download(release, cancel, progress):
             for block in _stream(release.url):
                 _abort(cancel)
                 total += len(block)
-                if total > release.size or time.monotonic() > deadline:
-                    raise UpdateError("文件大小异常或下载超时。")
+                if total > release.size:
+                    raise UpdateError("安装程序大小异常。")
                 out.write(block)
                 progress(total, release.size)
         verify_download(partial, release)
@@ -350,6 +354,16 @@ def download(release, cancel, progress):
                 folder.rmdir()
         except OSError:
             pass
+
+
+def manual_install_folder(path, release):
+    """Revalidate the exact download before revealing its folder. Never execute the file."""
+    if (integrity() != 0x3000 or path.name != SETUP or not FOLDER.fullmatch(path.parent.name)
+            or path.parent.parent != update_root(download_only=True) or path.resolve() != path
+            or path.parent.is_junction() or path.parent.is_symlink() or not safe_label(path.parent)):
+        raise UpdateError("无法确认安装包目录，请重新下载。")
+    verify_download(path, release)
+    return path.parent
 
 
 def schedule_install(path, release):
