@@ -1,11 +1,13 @@
 """Offline F7 from both gameflow sides to the fake all-chat receiver."""
 from dataclasses import replace
+from unittest.mock import Mock
 
 import pytest
+import requests
 
 from haikesi import game, live, match_chat, report_clipboard
 from haikesi.draft_stats import Stats
-from haikesi.report_lines import opponent_lines, valid_opponent_lines
+from haikesi.report_lines import opponent_lines, valid_opponent_line, valid_opponent_lines
 from test_draft_chat import scenario
 from test_f6_roundtrip import match
 from test_match_seats import lobby
@@ -14,7 +16,23 @@ from test_report_hotkey import keys, deliver
 
 F7 = 0x76
 HEROES = ("164", "555", "83", "122", "72")
-EXPECTED = ["千里马 派克", "上等马 德莱厄斯", "中等马 卡蜜尔", "下等马 斯卡纳", "纯牛马 约里克"]
+EXPECTED = [
+    "千里马 派克 | 海斗胜率60% | KDA 3.0",
+    "上等马 德莱厄斯 | 海斗胜率60% | KDA 3.0",
+    "中等马 卡蜜尔 | 海斗胜率60% | KDA 3.0",
+    "下等马 斯卡纳 | 海斗胜率60% | KDA 3.0",
+    "纯牛马 约里克 | 海斗胜率60% | KDA 3.0",
+]
+
+
+# The simulated client returns ten kills + assists and 7–11 deaths for users 5–9.
+SENT = [
+    "/all 千里马 派克 | 海斗胜率100% | KDA 1.4",
+    "/all 上等马 德莱厄斯 | 海斗胜率100% | KDA 1.2",
+    "/all 中等马 卡蜜尔 | 海斗胜率100% | KDA 1.1",
+    "/all 下等马 斯卡纳 | 海斗胜率100% | KDA 1.0",
+    "/all 纯牛马 约里克 | 海斗胜率100% | KDA 0.9",
+]
 
 
 @pytest.mark.parametrize("swap", [False, True])
@@ -79,9 +97,31 @@ def test_order_reuses_score_then_existing_win_rate_and_kda_rules():
     rows[2] = Stats(50, 31, 1)
     rows[4] = Stats(50, 30, 4)
     assert opponent_lines(HEROES, rows, 50).splitlines() == [
-        "千里马 约里克", "上等马 斯卡纳", "中等马 派克", "下等马 德莱厄斯", "纯牛马 卡蜜尔"]
+        "千里马 约里克 | 海斗胜率62% | KDA 1.0",
+        "上等马 斯卡纳 | 海斗胜率60% | KDA 4.0",
+        "中等马 派克 | 海斗胜率60% | KDA 3.0",
+        "下等马 德莱厄斯 | 海斗胜率60% | KDA 3.0",
+        "纯牛马 卡蜜尔 | 海斗胜率58% | KDA 10.0"]
     with pytest.raises(ValueError):
         opponent_lines(HEROES, [None, *rows[1:]], 50)
+
+
+@pytest.mark.parametrize("bad", [
+    "千里马 派克", "千里马 派克 | 海斗胜率100%", "千里马 派克 | KDA 1.4",
+    "千里马 派克 | 海斗胜率101% | KDA 1.4", "千里马 派克 | 海斗胜率60% | KDA -1.4",
+    EXPECTED[0] + " | 海斗综合分3000", EXPECTED[0] + "\n/all hi", "/team " + EXPECTED[0],
+])
+def test_all_chat_requires_exact_stats_and_no_command(bad):
+    assert not valid_opponent_line(bad)
+    assert not valid_opponent_lines("\n".join([bad, *EXPECTED[1:]]), HEROES)
+
+
+def test_opponent_long_name_and_kda_boundaries():
+    ids = ("888", *HEROES[1:])
+    text = opponent_lines(ids, [Stats(20, 20, 1000)] + [Stats(20, 0, -0.0)] * 4, 20)
+    assert text.startswith("千里马 烈娜塔 · 戈拉斯克 | 海斗胜率100% | KDA 999+\n")
+    assert text.count("海斗胜率0% | KDA 0.0") == 4
+    assert valid_opponent_lines(text, ids) and all(map(valid_opponent_line, text.splitlines()))
 
 
 @pytest.fixture()
@@ -142,7 +182,7 @@ def test_one_manual_press_emits_five_separate_all_lines(opposing, paste, limit):
         m.step()
     m.advance(600)
     c.tick()
-    assert m.chat.messages == ["/all " + row for row in EXPECTED]
+    assert m.chat.messages == SENT
     assert not m.chat.edit and not m.keys.down and not c.restore_job
     assert m.chat.pastes == (5 if paste else 0)
     assert m.chat.clipboard.content() == wide(SECRET)
@@ -151,6 +191,75 @@ def test_one_manual_press_emits_five_separate_all_lines(opposing, paste, limit):
     press(m)
     assert not m.work and not c.match_request and not c.draft_intent
     assert not c.match_cooldown and not c.match_coach_cooldown
+
+
+@pytest.mark.parametrize("failure", ["timeout", "empty", 503])
+def test_cold_history_retries_only_missing_player_and_sends_once(opposing, monkeypatch, failure):
+    m = opposing
+    get = m.room.get
+    first = []
+
+    def cold(url, **kwargs):
+        if "/matches?begIndex=0&" in url:
+            user = url.split("/matches?")[0].split("/")[-1]
+            first.append(user)
+            if user == "user-7" and first.count(user) == 1:
+                if failure == "timeout":
+                    raise requests.ReadTimeout()
+                if failure == "empty":
+                    return Mock(status_code=200, content=b"{}", json=lambda: {"games": {"games": []}})
+                return Mock(status_code=failure, content=b"")
+        return get(url, **kwargs)
+
+    monkeypatch.setattr(m.room, "get", cold)
+    press(m)
+    m.run("match-report")
+    assert sorted(first) == ["user-5", "user-6", "user-7", "user-7", "user-8", "user-9"]
+    for _ in range(36):
+        if not m.c.input_job:
+            break
+        m.step()
+    m.advance(600)
+    m.c.tick()
+    assert m.chat.messages == SENT and not m.work and not m.c.match_request
+
+
+@pytest.mark.parametrize("status,attempts", [(403, 1), (429, 1), (503, 2)])
+def test_unavailable_history_never_sends_partial_report(opposing, monkeypatch, status, attempts):
+    m = opposing
+    get = m.room.get
+    failed = Mock(return_value=Mock(status_code=status, content=b""))
+
+    def missing(url, **kwargs):
+        return failed() if "user-7/matches?" in url else get(url, **kwargs)
+
+    monkeypatch.setattr(m.room, "get", missing)
+    press(m)
+    m.run("match-report")
+    assert failed.call_count == attempts
+    assert not m.c.input_job and not m.chat.messages and not m.c.match_request
+    assert "4/5" in m.c.match_notice.present.call_args.args[0]
+
+
+@pytest.mark.parametrize("change", ["cancel", "changed_game", "expired"])
+def test_history_retry_requires_same_active_match(lobby, monkeypatch, change):
+    client = lobby.client
+    state = client.poll()
+    client._read.side_effect = game._TransientLCUError()
+    active = Mock(return_value=True)
+    clock = Mock(return_value=0.)
+
+    def pause(_seconds):
+        if change == "cancel":
+            active.return_value = False
+        elif change == "changed_game":
+            client._last = replace(state, game_id="200")
+        else:
+            clock.return_value = 6.
+
+    monkeypatch.setattr(game, "time", Mock(monotonic=clock, sleep=pause))
+    assert not list(client.opponent_history(state.opponent_seats[0], active))
+    client._read.assert_called_once()
 
 
 @pytest.mark.parametrize("issue", ["hidden", "stale", "bad-name", "other-game", "disabled", "tab", "conflict",
@@ -210,7 +319,7 @@ def test_stop_midway_on_escape(opposing):
     m.keys.down.clear()
     m.advance(12000)
     m.c.tick()
-    assert m.chat.messages == ["/all " + EXPECTED[0]]
+    assert m.chat.messages == SENT[:1]
     assert not m.c.input_job and not m.work and not m.c.draft_intent
 
 

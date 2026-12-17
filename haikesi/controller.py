@@ -922,8 +922,12 @@ class Controller(QObject):
             code = {match_chat.NO_TEAM: "live_mismatch", match_chat.NO_STATS: "no_history",
                     match_chat.NO_OPPONENTS: "live_mismatch", match_chat.NO_OPPONENT_STATS: "no_history",
                     match_chat.STALE: "expired"}.get(result.status, "query_failed")
-            self.report_status.record(code)
-            self.match_feedback(result.status)
+            if req.opponent and result.status == match_chat.NO_OPPONENT_STATS:
+                self.report_status.record(code, valid=result.valid_count)
+                self.match_feedback(f"仅查到对方 {result.valid_count}/5 人的海斗战绩，未发送排名")
+            else:
+                self.report_status.record(code)
+                self.match_feedback(result.status)
             return
         if not self.input_allowed(req):
             self.match_request = None

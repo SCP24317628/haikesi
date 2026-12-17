@@ -43,6 +43,10 @@ API_PATHS = {
 }
 RARITY = {"kSilver": "silver", "kGold": "gold", "kPrismatic": "prismatic"}
 SKILL_KEYS = {"1": "Q", "2": "W", "3": "E", "4": "R"}
+# The 16.23 Tencent catalog omits these transformed Tear items. Names and
+# specialRecipe IDs are from the 16.23 zh_cn/v1/items.json client data.
+TEAR_UPGRADES = {"2530": ("2526", "歌之权冠"), "3121": ("3119", "末日寒冬"),
+                 "3042": ("3004", "魔切"), "3040": ("3003", "炽天使之拥")}
 _KEY = re.compile(r"(?:heroes|augments|items|hero_rank|augment_rank|hero_[1-9]\d*)\Z")
 
 
@@ -738,7 +742,15 @@ class DataStore:
             return len(extra)
 
     def items(self) -> dict:
-        return self._get("items")
+        entries = self._get("items")
+        # Supplement only the display copy. An official entry always wins.
+        for iid, (base, name) in TEAR_UPGRADES.items():
+            source = entries.get(base)
+            if iid not in entries and isinstance(source, dict) and source.get("name"):
+                entries[iid] = {"id": iid, "name": name, "icon": f"{GTIMG}/item/{iid}.png",
+                                "desc": f"由{source['name']}升级", "price": source.get("price"),
+                                "name_source": "游戏客户端"}
+        return entries
 
     def hero_rank(self) -> dict:
         env = self._resource("hero_rank")
@@ -818,9 +830,10 @@ class DataStore:
             return True
 
     def referenced_icons(self) -> set[str]:
-        """All hero/augment icons and only equipment present in official builds."""
+        """Include both forms of Tear items even if the current builds list only one."""
         urls = {row["icon"] for row in [*self.heroes().values(), *self.augments().values()] if row.get("icon")}
-        item_ids = set()
+        item_ids = set(TEAR_UPGRADES)
+        item_ids.update(base for base, _ in TEAR_UPGRADES.values())
         for hid in self.heroes():
             for rows in self._resource("hero_" + _id(hid))["data"].get("builds", {}).values():
                 for row in rows:

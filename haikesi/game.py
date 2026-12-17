@@ -398,6 +398,10 @@ class _LCUError(Exception):
     pass
 
 
+class _TransientLCUError(_LCUError):
+    """A temporary read failure, distinct from denied access or invalid data."""
+
+
 class DraftChanged(_LCUError):
     """A read before the actual write invalidated the original request."""
 
@@ -811,11 +815,15 @@ class GameClient:
                     timeout=(0.7, read_timeout), allow_redirects=False,
                 )
             try:
+                if response.status_code in (408, 500, 502, 503, 504):
+                    raise _TransientLCUError("本地客户端状态暂不可用")
                 if response.status_code != 200 or len(response.content) > 4 * 1024 * 1024:
                     raise _LCUError("本地客户端状态暂不可用")
                 return response.json()
             finally:
                 response.close()
+        except (requests.Timeout, requests.ConnectionError):
+            raise _TransientLCUError("本地客户端连接超时或中断") from None
         except (requests.RequestException, ValueError, OSError):
             raise _LCUError("本地客户端连接失败") from None
 
@@ -868,15 +876,33 @@ class GameClient:
                 account = profile.get("puuid")
             if not _valid_account(account):
                 return
+            def page(route):
+                payload = self._read(route, session=history)
+                games = payload.get("games") if isinstance(payload, dict) else None
+                return games.get("games") if isinstance(games, dict) else games
+
+            # A cold history lookup can time out or briefly return an empty first
+            # page. Retry just that player's failed GET once within this request.
+            retry_available = opponent
             for start in range(0, 100, 20):
                 if not permitted() or not active() or (start and time.monotonic() >= next_page_until):
                     return
                 route = (f"/lol-match-history/v1/products/lol/{account}/matches"
                          f"?begIndex={start}&endIndex={start+19}")
-                payload = self._read(route, session=history)
-                games = payload.get("games") if isinstance(payload, dict) else None
-                rows = games.get("games") if isinstance(games, dict) else games
-                if not permitted() or not isinstance(rows, list) or not rows:
+                try:
+                    rows = page(route)
+                    retry = retry_available and start == 0 and rows == []
+                except _TransientLCUError:
+                    if not retry_available:
+                        raise
+                    retry = True
+                if retry:
+                    retry_available = False
+                    time.sleep(.25)
+                    if not permitted() or not active() or time.monotonic() >= next_page_until:
+                        return
+                    rows = page(route)
+                if not permitted() or not active() or not isinstance(rows, list) or not rows:
                     return
                 yield account, rows[:100-start]
                 if len(rows) != 20:

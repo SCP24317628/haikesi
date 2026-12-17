@@ -106,7 +106,7 @@ def prepare_opponents(state, store, limit, client, active):
     if not active() or not verified() or not active():
         return Result(STALE)
     if not all(rows):
-        return Result(NO_OPPONENT_STATS)
+        return Result(NO_OPPONENT_STATS, valid_count=sum(row is not None for row in rows))
     return Result("", opponent_lines(heroes, rows, limit), valid_count=len(rows))
 
 

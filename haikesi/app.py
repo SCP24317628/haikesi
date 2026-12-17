@@ -399,7 +399,7 @@ class SettingsDialog(QDialog):
         report_layout.addLayout(samples)
         report_layout.addWidget(label("按海斗综合分排名，分数不全时先比胜率，再比 KDA。少于两人有战绩时不分档。", "muted", True))
         report_layout.addWidget(label(f"{OPPONENT_KEY}　对方排名 · 所有人频道 /all", "status"))
-        report_layout.addWidget(label("仅限局内手动发送。按一次从高到低发五行，每行只有称号和英雄名。对方战绩不全时不发。", "muted", True))
+        report_layout.addWidget(label("仅限局内手动发送。按排名发五行，含称号、英雄名、海斗胜率和 KDA。战绩不全时不发。", "muted", True))
         report_layout.addWidget(label(f"{COACH_KEY}　阵容教练 · 己方队聊", "status"))
         report_layout.addWidget(label("每按一次发一条。选人时建议补位和备选英雄，局内提示技能配合、进场时机和应对方法。", "muted", True))
         report_layout.addWidget(label("局内请先关闭聊天框，保持游戏在前台", "status"))

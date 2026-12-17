@@ -22,18 +22,6 @@ def image_bytes(data: bytes) -> bool:
     return data.startswith(b"\x89PNG\r\n\x1a\n") or data.startswith(b"\xff\xd8\xff") or (data.startswith(b"RIFF") and data[8:12] == b"WEBP")
 
 
-def icon_urls(store: DataStore) -> set[str]:
-    urls = {row["icon"] for row in [*store.heroes().values(), *store.augments().values()] if row.get("icon")}
-    item_ids = set()
-    for hid in store.heroes():
-        for rows in store.hero_detail(hid).get("builds", {}).values():
-            for row in rows:
-                item_ids.update(row.get("items", []))
-    items = store.items()
-    urls.update(items[i]["icon"] for i in item_ids if i in items and items[i].get("icon"))
-    return urls
-
-
 def fetch_icons(store, cancel, output):
     output.mkdir(parents=True, exist_ok=True)
     manifest_path = output.parent / "icon_manifest.json"
@@ -41,7 +29,7 @@ def fetch_icons(store, cancel, output):
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         manifest = {"source": "腾讯101", "icons": {}}
-    urls = sorted(icon_urls(store))
+    urls = sorted(store.referenced_icons())
     failures = {}
     for index, url in enumerate(urls, 1):
         validate_url(url)

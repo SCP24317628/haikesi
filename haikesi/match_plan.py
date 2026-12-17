@@ -3,12 +3,13 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
+from .data import TEAR_UPGRADES
 from .draft_advice import primary_roles
 
 
 # A transformed item occupies its original place in a build. Do not ask for a
 # second tear item, second pair of boots or another quest ingredient.
-_TRANSFORMS = {"3040": "3003", "3042": "3004", "3121": "3119", "2530": "2526",
+_TRANSFORMS = {**{iid: base for iid, (base, _) in TEAR_UPGRADES.items()},
                "2421": "2420", "3168": "3008", "3170": "3009", "3171": "3158",
                "3172": "3006", "3173": "3111", "3174": "3047", "3175": "3020"}
 _BOOTS = frozenset("3006 3008 3009 3020 3047 3111 3158".split())
@@ -64,7 +65,7 @@ _CARD_PATHS = {
 _LATE_STARTERS = {"3084", "2503", "6655", "6657", "3003", "3004", "3119", "3032", "126697"}
 _CRIT_ITEMS = _ANCHORS["crit"] | {"3033", "6673", "6675"}
 _MANA_FIRST = {"2503", "6655", "3118", "6657"}
-_TEAR = {"3003", "3004", "3119", "2526"}
+_TEAR = {base for base, _ in TEAR_UPGRADES.values()}
 _PATHS = {
     "burn": ("2503", "6653", "3089"),
     "power": ("6655", "3089", "4645"),

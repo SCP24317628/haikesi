@@ -411,8 +411,9 @@ def diagnostics(report_path: Path | None, screenshot_path: Path | None, verify_f
                 from .report_lines import opponent_lines, valid_opponent_lines
                 ranked = opponent_lines(team, rows, 50)
                 if (not valid_opponent_lines(ranked, team) or ranked.splitlines() != [
-                        f"{grade} {store.heroes()[team[index]]['name']}" for grade, index in (
-                            ("千里马", 0), ("上等马", 2), ("中等马", 1), ("下等马", 3), ("纯牛马", 4))]):
+                        f"{grade} {store.heroes()[team[index]]['name']} | {expected[index].split(' | ', 1)[1]}"
+                        for grade, index in (("千里马", 0), ("上等马", 2), ("中等马", 1),
+                                             ("下等马", 3), ("纯牛马", 4))]):
                     raise ValueError("对方排名离线排版异常")
                 report["checks"]["opponent_report"] = {"synthetic": True, "lines": 5, "sent": False}
                 draft_hint = format_coach(team, store, draft=True, bench=["54"])
@@ -496,6 +497,14 @@ def diagnostics(report_path: Path | None, screenshot_path: Path | None, verify_f
                     report["checks"]["destiny_shop"] = {
                         "hero": "145", "items": choices, "top_unchanged": True, "left_list": True,
                         "regular_builds": len(shop._guide.sets), "removed_on_undo": True}
+                    shop.present(store, "40", screen)
+                    builds = shop._guide.sets
+                    if (not shop.isVisible() or shop.grab().isNull() or len(builds) != 3
+                            or any(item.icon not in shop._icons or item.name.startswith("ID ")
+                                   for _, row in builds for item in row)):
+                        raise ValueError("迦娜的商店推荐装备名称或图标缺失")
+                    report["checks"]["janna_shop"] = {"rendered": True, "builds": len(builds),
+                        "upgrades": [item.name for _, row in builds for item in row if item.id == "2530"]}
                 finally:
                     shop.hide()
                 pages.draft.refresh(None)

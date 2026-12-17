@@ -32,6 +32,11 @@ def champion_name(hero_id: str) -> str:
     return _trusted_names().get(hero_id, "")
 
 
+def _stats_text(row: Stats) -> str:
+    kda = f"{row.kda:z.1f}" if row.kda <= 999.9 else "999+"
+    return f"海斗胜率{row.wins / row.games:.0%} | KDA {kda}"
+
+
 def opponent_lines(hero_ids, rows, limit):
     """Use the same relative ranks as the allied report, ordered by title."""
     rows = clean_rows(rows, limit)
@@ -39,27 +44,34 @@ def opponent_lines(hero_ids, rows, limit):
     if (len(names) != 5 or len(rows) != 5 or not all(rows)
             or not all(names) or len(set(names)) != len(names)):
         raise ValueError("对方英雄或战绩不完整")
-    ranked = dict(zip(labels(rows), names, strict=True))
-    return "\n".join(f"{title} {ranked[icon]}" for icon, title in _MATCH_TITLES.items() if icon in ranked)
+    ranked = {icon: f"{name} | {_stats_text(row)}"
+              for icon, name, row in zip(labels(rows), names, rows, strict=True)}
+    return "\n".join(f"{title} {ranked[icon]}" for icon, title in _MATCH_TITLES.items())
 
 
 def valid_opponent_line(line):
-    if not isinstance(line, str):
+    if not isinstance(line, str) or len(line) > 64:
         return False
-    grade, _, name = line.partition(" ")
-    return grade in _MATCH_TITLES.values() and name in _trusted_names().values()
+    grade, _, rest = line.partition(" ")
+    return grade in _MATCH_TITLES.values() and bool(_match_opponent_name(rest))
+
+
+def _match_opponent_name(value):
+    name, _, stats = value.partition(" | ")
+    return name if name in _trusted_names().values() and _STATS.fullmatch(stats) else ""
 
 
 def valid_opponent_lines(text, hero_ids):
     """Only accept the expected ranks and each of the verified enemy champions once."""
-    if not isinstance(text, str) or len(hero_ids) != 5:
+    if not isinstance(text, str) or len(text) > 65 * 5 or len(hero_ids) != 5:
         return False
     names = {champion_name(h) for h in hero_ids}
     lines = text.split("\n")
     if "" in names or len(names) != len(hero_ids) or len(lines) != len(hero_ids):
         return False
     for title, line in zip(_MATCH_TITLES.values(), lines):
-        grade, _, name = line.partition(" ")
+        grade, _, rest = line.partition(" ")
+        name = _match_opponent_name(rest)
         if grade != title or name not in names:
             return False
         names.remove(name)
@@ -94,8 +106,7 @@ def _format(prefixes, rows, *, in_game):
         if in_game and title:
             title = _MATCH_TITLES[title]
         grade = "单人不分档" if solo else title or "未分档"
-        kda = f"{row.kda:z.1f}" if row.kda <= 999.9 else "999+"
-        lines.append(f"{prefix} {grade} | 海斗胜率{row.wins / row.games:.0%} | KDA {kda}")
+        lines.append(f"{prefix} {grade} | {_stats_text(row)}")
     return "\n".join(lines)
 
 

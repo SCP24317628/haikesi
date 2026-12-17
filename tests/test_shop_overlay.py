@@ -9,8 +9,20 @@ from unittest.mock import Mock, patch
 
 import pytest
 
+from haikesi.data import DataStore
+from haikesi.match_plan import canonical
+from haikesi.runtime import resources
+from haikesi.shop_advice import ShopAdvisor
 from haikesi.shop_overlay import ShopOverlay, shop_guide, shop_rect
 from haikesi.vision import window as win
+
+
+UPGRADES = [
+    ("3004", "魔宗", "3042", "魔切"),
+    ("3003", "大天使之杖", "3040", "炽天使之拥"),
+    ("2526", "耳语头环", "2530", "歌之权冠"),
+    ("3119", "凛冬之临", "3121", "末日寒冬"),
+]
 
 
 @pytest.mark.parametrize("width,height", [(900, 650), (1280, 720), (1920, 1080), (2560, 1440), (3840, 2160)])
@@ -27,17 +39,50 @@ def test_guide_preserves_unknown_ids_counts_and_missing_rates_without_fetching()
     store = Mock()
     store.heroes.return_value = {"51": {"alias": "Caitlyn", "name": "凯特琳"}}
     store.hero_detail.return_value = {"builds": {
-        "start": [{"items": ["2003", "2003"]}], "core": [{"items": ["2530", "3121"]}],
+        "start": [{"items": ["2003", "2003"]}], "core": [{"items": ["999991", "999992"]}],
     }}
     store.items.return_value = {"2003": {"name": "生命药水"}}
     guide = shop_guide(store, "51")
     assert guide.start[0].name == "生命药水×2"
     assert guide.sets[0][0] == "—"
-    assert [i.name for i in guide.sets[0][1]] == ["ID 2530", "ID 3121"]
+    assert [i.name for i in guide.sets[0][1]] == ["ID 999991", "ID 999992"]
     store.icon_path.assert_not_called()
     assert shop_guide(store, "0") is None
     store.hero_detail.return_value = {}
     assert shop_guide(store, "51") is None
+
+
+@pytest.mark.parametrize("base,base_name,upgrade,name", UPGRADES)
+def test_tear_upgrades_have_distinct_icons_and_share_one_purchase(base, base_name, upgrade, name):
+    root = resources() / "tencent"
+    store = DataStore(root, root, client=object())
+    items = store.items()
+    referenced = store.referenced_icons()
+    for iid, expected in ((base, base_name), (upgrade, name)):
+        entry = items[iid]
+        assert entry["id"] == iid and entry["name"] == expected
+        assert entry["icon"].endswith(f"/item/{iid}.png")
+        assert entry["icon"] in referenced and store.icon_path(entry["icon"]) is not None
+    assert canonical(upgrade) == canonical(base) == base
+    with patch.object(store, "hero_detail", return_value={"builds": {"full": [
+            {"items": [upgrade, "3158"]}, {"items": [base, "3158"]}]}}):
+        guide = shop_guide(store, "81")
+        assert [row[0].name for _, row in guide.sets] == [name, base_name]
+        advisor = ShopAdvisor(store, "81", guide)
+        for owned in (base, upgrade):
+            advice = advisor.advise({"items": [owned], "gold": 4000}, [])
+            assert base in advice.owned and advice.target not in (base, upgrade)
+
+
+def test_tear_upgrades_never_overwrite_a_new_official_entry_or_modify_snapshot(tmp_path):
+    store = DataStore(tmp_path, tmp_path, client=object())
+    assert not store.items()
+    original = {"3004": {"name": "魔宗"}, "3042": {"name": "更新后的装备", "icon": "new"}}
+    store._loaded["items"] = {"data": original}
+    assert store.items()["3042"] == original["3042"]
+    del original["3042"]
+    assert store.items()["3042"]["name"] == "魔切"
+    assert "3042" not in original
 
 
 def test_shop_strip_offscreen():
@@ -53,8 +98,6 @@ def test_shop_strip_offscreen():
 if __name__ == "__main__":
     from PySide6.QtCore import Qt
     from haikesi.main import _block_network, _qt
-    from haikesi.data import DataStore
-    from haikesi.runtime import resources
 
     network = _block_network()
     app = _qt()
@@ -104,4 +147,16 @@ if __name__ == "__main__":
             assert not overlay._icons and not overlay.grab().isNull()
         overlay.present(store, "", game)
         assert not overlay.isVisible()
+        pure = ShopOverlay(pure_mode=True)
+        pure.present(store, "40", game)
+        assert pure.isVisible() and not pure.grab().isNull()
+        assert [row[0].name for _, row in pure._guide.sets] == ["歌之权冠"] * 3
+        assert all(item.icon in pure._icons for _, row in pure._guide.sets for item in row)
+        builds = {"full": [{"items": [iid for _, _, iid, _ in UPGRADES]},
+                            {"items": [iid for iid, _, _, _ in UPGRADES]}]}
+        with patch.object(store, "hero_detail", return_value={"builds": builds}):
+            pure.present(store, "81", game)
+            assert pure.isVisible() and not pure.grab().isNull()
+            assert all(not pure._icons[item.icon].isNull() for _, row in pure._guide.sets for item in row)
+        pure.hide()
     assert not network["attempts"]
