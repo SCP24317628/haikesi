@@ -20,8 +20,8 @@ from test_controller import FakeSignal, bare_vision
 
 
 @pytest.mark.parametrize("grade,expected", [
-    ("S", "#ff7078"), ("S+", "#ff7078"), ("A", "#f6c35d"), ("A-", "#f6c35d"),
-    ("B", "#68df9c"), ("C", "#c3cedd")])
+    ("S", "#ff465d"), ("S+", "#ff465d"), ("A", "#ffca54"), ("A-", "#ffca54"),
+    ("B", "#36eea4"), ("C", "#c4d8ef")])
 def test_pick_grade_palette_and_hero_only_text(grade, expected):
     row = {"hero_name": "斯维因", "tier": grade, "rank": 1, "pick": .1917,
            "overall_win": .5964, "overall_stat_date": "2026-12-12"}
@@ -201,6 +201,15 @@ def _check_overlay_reuse():
             card.present(row, box, rect)
             assert card.isVisible()
             assert position.called
+            original = card._presented_rect
+            card.options["card_anchor"] = "above"
+            card.present(row, box, rect)
+            higher = card._presented_rect
+            assert higher.left == original.left and higher.bottom < original.top
+            assert higher.top >= rect.top
+            card.options["size"] = 135
+            card.present(row, (200, 260, 400, 290), Rect(0, 0, 1280, 720))
+            assert card._presented_rect.width < .342 * 720
     finally:
         card.close()
         app.processEvents()

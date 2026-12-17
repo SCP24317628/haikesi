@@ -43,7 +43,7 @@ def deal(tracker, ids, n=1, key=KEY, hero=HERO):
 
 def test_grant_is_retractable_and_specials_do_not_count(tracker, tmp_path):
     journal = Journal(tmp_path)
-    journal.enter(KEY, HERO, True, False)
+    journal.enter(KEY, HERO)
     journal.last_choices = list(PRISM)
     live = {"level": 3, "items": ["3081"], "gold": 2000}
 

@@ -1,4 +1,4 @@
-"""User-initiated updates. No credentials, periodic requests or silent installs."""
+"""GitHub stable releases for automatic and manual Windows upgrades."""
 from __future__ import annotations
 
 import ctypes
@@ -30,6 +30,12 @@ MAX_SIZE = 512 * 1024**2
 LOW_HINT = "当前为低完整性环境。请退出助手，用普通账户在本机用户目录重新安装，不要修改系统安全设置。"
 FOLDER = re.compile(r"setup-[a-z0-9_]{8}")
 EVENTS = {
+    "startup": "启动时检查 GitHub 正式版",
+    "background": "更新超过 10 秒，继续在后台处理",
+    "deferred": "当前不适合升级，保留安装包到下次启动",
+    "staged": "已预下载并校验，下次启动安装",
+    "cached": "已复用校验通过的安装包",
+    "automatic": "已请求 Windows 更新并重新启动助手",
     "check": "手动检查 GitHub 正式版",
     "current": "当前版本无需更新",
     "found": "发现新版本",
@@ -208,8 +214,28 @@ def safe_label(path):
             kernel.LocalFree(desc)
 
 
+def installed_dir():
+    """Only the running, local Inno installation may opt into in-place upgrades."""
+    if os.name != "nt" or not getattr(sys, "frozen", False):
+        return None
+    exe = Path(sys.executable)
+    app = exe.parent
+    marker = app / "_uninstall" / "unins000.dat"
+    try:
+        if (exe.name.lower() != "haikesi.exe" or not re.fullmatch("[a-zA-Z]:", app.drive)
+                or ctypes.WinDLL("kernel32").GetDriveTypeW(app.anchor) != 3
+                or not marker.is_file() or not exe.is_file()
+                or any(p.resolve(strict=True) != p or not safe_label(p)
+                       for p in (app, exe, marker.parent, marker, app / "_internal"))
+                or integrity() not in (0x2000, 0x3000)):
+            return None
+        return app
+    except OSError:
+        return None
+
+
 def update_root(*, download_only=False):
-    """An elevated desktop can save a verified package, never run it through the helper."""
+    """Prefer the real app's update directory. Keep portable helper restrictions."""
     level = integrity()
     if level is None:
         raise UpdateError("无法确认助手的 Windows 权限级别，已停止安装。")
@@ -217,6 +243,17 @@ def update_root(*, download_only=False):
         raise UpdateError(LOW_HINT)
     if level >= 0x3000 and not (download_only and level == 0x3000):
         raise UpdateError("请用普通用户权限重启助手后更新，无需管理员权限。")
+    if app := installed_dir():
+        root = app / "update"
+        try:
+            root.mkdir(exist_ok=True)
+            if root.resolve(strict=True) != root or not safe_label(root):
+                raise UpdateError("安装目录下的更新文件夹不安全。")
+            with tempfile.TemporaryFile(dir=root):
+                pass
+            return root
+        except OSError:
+            pass  # A read-only installation can still use the local profile.
     buf = ctypes.create_unicode_buffer(32768)
     if ctypes.WinDLL("shell32").SHGetFolderPathW(None, 28, None, 0, buf) != 0 or not buf.value:
         raise UpdateError("无法定位本机用户目录。")
@@ -354,6 +391,44 @@ def download(release, cancel, progress):
                 folder.rmdir()
         except OSError:
             pass
+
+
+def cached_setup(release, cancel):
+    """Resume a deferred *complete* setup only after fresh GitHub verification."""
+    root = update_root(download_only=True)
+    for folder in root.glob("setup-????????"):
+        _abort(cancel)
+        path = folder / SETUP
+        try:
+            if (FOLDER.fullmatch(folder.name) and folder.resolve(strict=True) == folder
+                    and safe_label(folder) and set(folder.iterdir()) == {path}
+                    and path.resolve(strict=True) == path
+                    and path.stat().st_size == release.size):
+                verify_download(path, release)
+                _abort(cancel)
+                return path
+        except (UpdateError, OSError):
+            _abort(cancel)
+    return None
+
+
+def launch_upgrade(path, release, minimized):
+    """Called by the running installation only, after releasing the app mutex."""
+    app = installed_dir()
+    if (not app or path.name != SETUP or not FOLDER.fullmatch(path.parent.name)
+            or path.parent.parent != update_root(download_only=True)
+            or path.resolve(strict=True) != path or not safe_label(path.parent)
+            or set(path.parent.iterdir()) != {path}):
+        raise UpdateError("安装位置或更新目录不匹配。")
+    with _read_lock(path):
+        verify_download(path, release)
+        if _game_running():
+            raise UpdateError("对局已开始，暂缓安装。")
+        # Let the Windows shell enforce its normal origin and consent checks.
+        args = ["/SILENT", "/NORESTART", "/SP-", f"/DIR={app}", f"/HAIKESIUPDATE={os.getpid()}"]
+        if minimized:
+            args.append("/HAIKESIMIN=1")
+        os.startfile(str(path), "open", arguments=subprocess.list2cmdline(args), cwd=str(app))
 
 
 def manual_install_folder(path, release):

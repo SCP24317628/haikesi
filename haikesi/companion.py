@@ -1,8 +1,7 @@
-"""Current round, discovery and personal history. All Qt changes stay on the GUI thread."""
-from collections import Counter
+"""Current round, discovery and augment preferences. All Qt changes stay on the GUI thread."""
 from functools import lru_cache
 from html import escape
-from time import localtime, strftime, monotonic
+from time import monotonic
 import threading
 from pathlib import Path
 
@@ -11,7 +10,7 @@ from PySide6.QtWidgets import (QComboBox, QHBoxLayout, QPushButton, QTextBrowser
                                QVBoxLayout, QWidget, QMessageBox, QSizePolicy, QFileDialog)
 
 from .draft import DraftPanel
-from .journal import Journal, stats
+from .journal import Journal
 from .live import LiveReader
 from .shop_advice import ShopAdvisor
 from .shop_overlay import shop_guide
@@ -68,11 +67,6 @@ def advice(picks):
     return "<br>".join(notes)
 
 
-def summary(numbers):
-    n, wins, known = numbers
-    return f"{n} 局 · {wins}/{known} 胜 · {wins/known:.1%}" if known else f"{n} 局 · 暂无胜负"
-
-
 def search():
     field = QComboBox()
     field.setEditable(True)
@@ -118,14 +112,7 @@ class Companion(QObject):
         self.import_button.clicked.connect(self.import_titles)
         self.atlas = self.page("图鉴", self.find, self.pref, self.import_button)
         self.find.currentTextChanged.connect(self.describe)
-        self.reset = QPushButton("清空战绩")
-        self.reset.setToolTip("清空本机对局和统计，保留强化偏好与本局记录")
-        self.reset.clicked.connect(self.clear)
-        self.scope = QComboBox()
-        self.scope.addItems(["最近对局与复盘", "英雄统计", "强化统计"])
-        self.scope.currentIndexChanged.connect(self.history)
-        self.past = self.page("战绩", self.scope, self.reset)
-        browsers = [self.current, self.atlas, self.past]
+        browsers = [self.current, self.atlas]
         if not self.pure_mode:
             browsers.append(c.detail.browser)
         for browser in browsers:
@@ -169,7 +156,6 @@ class Companion(QObject):
         self.draft.refresh(self.c.state)
         self.render()
         self.describe()
-        self.history()
 
     def import_titles(self):
         if self.c.state.in_game or self.c.updating:
@@ -206,7 +192,6 @@ class Companion(QObject):
         self.draft.refresh(state)
         j = self.j
         before = j.key, j.hero
-        enabled = self.c.view.options["history"]
         if state.in_game and state.is_hex and state.game_id:
             hero = state.hero_id
             pick = self.c.manual_shop_pick
@@ -217,11 +202,11 @@ class Companion(QObject):
                     and not state.game_id.startswith("local-") and j.hero == hero):
                 j.key = key
             if hero in self.heroes:
-                j.enter(key, hero, state.phase == "InProgress", enabled)
+                j.enter(key, hero)
             elif key != j.key:
-                j.finish(enabled)
+                j.clear_current()
         elif j.key and (not state.in_game or state.queue_id is not None):
-            j.finish(enabled)
+            j.clear_current()
         if before != (j.key, j.hero):
             self.generation += 1
             self.plan_key = None
@@ -230,8 +215,6 @@ class Companion(QObject):
             self.c.shop_overlay.set_context({}, [])
             self.c.detail.hide()
             self.render()
-            self.history()
-            self.describe()
         if (not j.key or self.c.paused or not state.connected or j.hero != self.c.active_hero
                 or not state.in_game or not state.is_hex or j.key != (state.game_root, state.game_id)):
             return
@@ -370,11 +353,6 @@ class Companion(QObject):
                 return
             j.change(value, verb == "remove")
             self._invalidate_reasons()
-        elif verb in ("win", "loss", "undo") and value.isdecimal() and len(value) <= 3 and int(value) < len(j.history):
-            j.history[int(value)]["result"] = "" if verb == "undo" else verb
-            j.save()
-            self.history()
-            self.describe()
 
     def icon(self, key, size=28, hero=False):
         row = (self.heroes if hero else self.cards).get(key, {})
@@ -511,7 +489,6 @@ class Companion(QObject):
         self.pref.setEnabled(bool(aid))
         self.pref.setCurrentIndex(max(0, self.pref.findData(j.preferences.get(aid, ""))))
         lines = [ink("保存失败，请检查本地目录写入权限。", ROSE)] if j.dirty else []
-        collected = stats(j.history, "picks")
         if aid:
             card = self.cards[aid]
             rarity, tint, _ = RARITY.get(card.get("rarity"), ("强化", GOLD, ""))
@@ -524,12 +501,11 @@ class Companion(QObject):
             pref = j.preferences.get(aid)
             if self.pure_mode:
                 pref = "star" if pref == "star" else None
-            lines.append(panel("个人记录", ink(("已收藏" if pref else "用上方菜单收藏这张卡。") if self.pure_mode else hint.get(pref, "用上方偏好菜单收藏这张卡，或调整它的推荐优先级。")),
-                               right=ink(summary(collected.get(aid, (0, 0, 0))), TEXT, 14), accent=CYAN))
+            lines.append(panel("收藏" if self.pure_mode else "强化偏好", ink(("已收藏" if pref else "用上方菜单收藏这张卡。") if self.pure_mode else hint.get(pref, "用上方偏好菜单收藏这张卡，或调整它的推荐优先级。")),
+                               accent=CYAN))
         else:
-            count = len(collected.keys() & set(self.names.values()))
-            lines.append(panel("强化图鉴", ink("点卡名查看效果和个人战绩。想找其他强化？在上方输入名称。"),
-                               emblem("book"), ink(f"用过 {count} / {len(self.names)} 张", CYAN, 14, True), large=True))
+            lines.append(panel("强化图鉴", ink("点卡名查看效果，也可以在上方搜索并收藏常用强化。"),
+                               emblem("book"), ink(f"共 {len(self.names)} 张", CYAN, 14, True), large=True))
             if self.missing:
                 lines.append(ink("榜单缺少卡名，请更新数据 · " + escape("、".join(self.missing[:30])), ROSE))
             for code, name in PREFERENCES.items():
@@ -543,70 +519,6 @@ class Companion(QObject):
                 continue
             group = [k for k in style.cards if k in self.cards]
             if group:
-                used = sum(k in collected for k in group)
                 lines.append(panel(style.name, ("" if self.pure_mode else ink(style.tip)) + self.grid(group),
-                                   right=ink(f"用过 {used} / {len(group)} 张")))
+                                   right=ink(f"{len(group)} 张")))
         self.atlas.setHtml("".join(lines))
-
-    def match_panel(self, i, game, pairs):
-        result = game["result"]
-        status, color = {"win": ("胜利", CYAN), "loss": ("失败", ROSE), "": ("待确认", GOLD)}[result]
-        actions = (link(f"undo/{i}", "撤销", MUTED) if result else
-                   link(f"win/{i}", "记胜") + GAP + link(f"loss/{i}", "记负", ROSE))
-        at = strftime("%m/%d %H:%M", localtime(game["at"])) if game["at"] else ""
-        title = self.name(game["hero"]) + GAP + ink(at)
-        picks = game["picks"]
-        cards = GAP.join(self.icon(k, 23) + "&nbsp;" + self.label(k) for k in picks)
-        notes = [ink(cards, TEXT) if cards else ink("这局没有记录强化。"), "" if self.pure_mode else advice(picks)]
-        if len(self.j.history) >= 5:
-            rare = next((pair for n, k in enumerate(picks) for other in picks[n+1:]
-                         if pairs[pair := tuple(sorted((k, other)))] == 1), None)
-            if rare:
-                notes.append(ink("最近仅搭配过一次" + GAP + " + ".join(map(self.label, rare))))
-        return panel(title, "<br>".join(filter(None, notes)), self.icon(game["hero"], 34, hero=True),
-                     ink(status, color, 15, True) + GAP + actions, color)
-
-    def history(self):
-        j = self.j
-        mode = self.scope.currentIndex()
-        self.reset.setEnabled(bool(j.history))
-        lines = [ink("保存失败，请检查本地目录写入权限。", ROSE)] if j.dirty else []
-        if not self.c.view.options["history"]:
-            lines.append(panel("已暂停记录新对局", ink("在设置中开启战绩记录后，新对局会保存在本机。")))
-        if not j.history:
-            lines.append(panel("还没有对局记录", ink("保持助手运行到海克斯对局结束，就能在这里回顾刚才的搭配。", TEXT, 14),
-                               emblem("battle"), large=True))
-            lines.append(panel("想知道哪套搭配更顺手？",
-                               ink("在「本局」记下强化，赛后查看「英雄统计」和「强化统计」。"
-                                   "<br>最近 300 局保存在本机，只有确认胜负的对局才计入胜率。"),
-                               emblem("book", 32), accent=CYAN))
-        else:
-            results = Counter(g["result"] for g in j.history)
-            known = results["win"] + results["loss"]
-            rate = f'{results["win"] / known:.1%}' if known else "—"
-            record = f'{results["win"]} 胜{GAP}{results["loss"]} 负{GAP}{results[""]} 待确认'
-            lines.append(panel(f"最近 {len(j.history)} 局", ink(record, TEXT, 14) + GAP + ink("仅按已确认胜负计算"),
-                               emblem("battle"), ink(f"胜率  {rate}", CYAN, 17, True), large=True))
-            if mode:
-                counts = stats(j.history, "hero" if mode == 1 else "picks")
-                if not counts:
-                    lines.append(ink("这些对局还没记录强化。下一局可以在「本局」搜索补记。"))
-                for k, values in counts.items():
-                    lines.append(panel(self.name(k) if mode == 1 else self.label(k), icon=self.icon(k, 32, mode == 1),
-                                       right=ink(summary(values), TEXT, 14), accent=GOLD))
-            else:
-                pairs = Counter(tuple(sorted((k, other))) for g in j.history for i, k in enumerate(g["picks"])
-                                for other in g["picks"][i+1:])
-                lines.extend(self.match_panel(i, game, pairs) for i, game in enumerate(j.history))
-        y = self.past.verticalScrollBar().value() if mode == getattr(self, "_mode", -1) else 0
-        self._mode = mode
-        self.past.setHtml("".join(lines))
-        self.past.verticalScrollBar().setValue(y)
-
-    def clear(self):
-        if QMessageBox.question(self.c.view, "清空战绩", "清空本机历史对局与个人统计？保留强化偏好和本局记录。",
-                                QMessageBox.Yes | QMessageBox.No, QMessageBox.No) == QMessageBox.Yes:
-            self.j.history.clear()
-            self.j.save()
-            self.history()
-            self.describe()

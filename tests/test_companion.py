@@ -34,7 +34,7 @@ def control(monkeypatch, tmp_path):
         app.processEvents()
 
 
-def test_round_and_review(control):
+def test_round_clears_without_history(control):
     c = control
     p = c.companion
     state = GameState(True, "ChampSelect", "51", ["51", "99"], "12", 2400, True, False,
@@ -43,7 +43,7 @@ def test_round_and_review(control):
     assert p.tabs.currentWidget() is p.draft
     state.phase, state.in_game = "InProgress", True
     c.events.game.emit(state)
-    assert p.j.played and p.j.hero == "51"
+    assert p.j.key and p.j.hero == "51"
     ids = ["1004", "1045", "1092"]
     p.advise(c.store.recommend("51", ids), "51", ids)
     assert not p.j.picks and p.j.last_choices == ids
@@ -61,13 +61,10 @@ def test_round_and_review(control):
     assert p.context("51")[0]["gold"] == 123
     assert not p.context("22")[0]
     c.events.game.emit(GameState(True, "EndOfGame"))
-    assert len(p.j.history) == 1 and not p.j.picks
-    assert "胜利" in p.past.toPlainText() and "灼烧暴击流" in p.past.toPlainText()
-    p.action(QUrl("local:undo/0"))
-    assert "待确认" in p.past.toPlainText()
-    p.action(QUrl("local:loss/0"))
-    p.scope.setCurrentIndex(2)
-    assert "0/1 胜" in p.past.toPlainText()
+    assert not p.j.key and not p.j.picks and not p.live
+    assert not hasattr(p, "past") and not hasattr(p.j, "history")
+    assert not (c.directory / "journal.json").exists()
+    assert not p.j.path.exists()
 
 
 def test_old_snapshot_cannot_contaminate_next_match(control):
@@ -78,14 +75,14 @@ def test_old_snapshot_cannot_contaminate_next_match(control):
         if match == "1":
             token = p.request
     p.take((token, {"items": ["3089"], "augments": ["1045"], "result": "win"}))
-    assert not p.j.items and not p.j.picks and not p.j.result
+    assert not p.live and not p.j.picks
     assert not p.context("51")[0]
 
 
 def test_round_cards_expose_only_valid_actions_and_local_artwork(control):
     p = control.companion
     assert not p.add.isEnabled() and "等待海克斯对局" in p.current.toPlainText()
-    p.j.enter("sample", "99", True, True)
+    p.j.enter("sample", "99")
     p.j.live({"augments": ["1045"]})
     p.j.change("1092")
     p.j.last_choices = ["1045", "1092", "1048"]
@@ -102,18 +99,34 @@ def test_round_cards_expose_only_valid_actions_and_local_artwork(control):
     assert "local:all/" in p.atlas.toHtml() and "暴击爆发流" in p.atlas.toPlainText()
 
 
-def test_history_excludes_unknown_games_from_displayed_win_rate(control):
-    p = control.companion
-    assert not p.reset.isEnabled() and "还没有对局记录" in p.past.toPlainText()
-    p.j.history = [dict(hero="99", picks=[], items=[], result="", at=0)]
-    p.history()
-    assert "%" not in p.past.toPlainText() and "待确认" in p.past.toPlainText()
-    assert "local:win/0" in p.past.toHtml() and "local:loss/0" in p.past.toHtml()
-    p.j.history.extend(dict(hero="99", picks=[], items=[], result=r, at=0) for r in ("win", "loss"))
-    p.history()
-    assert "50.0%" in p.past.toPlainText() and "local:undo/1" in p.past.toHtml()
-    p.scope.setCurrentIndex(2)
-    assert "还没记录强化" in p.past.toPlainText()
+def test_no_personal_results_in_navigation_settings_or_atlas(control):
+    c = control
+    p = c.companion
+    assert "战绩" not in c.view.tabs.controls
+    assert all(btn.accessibleName() != "我的战绩" for btn in c.view.tabs.controls.values())
+    assert "history" not in SettingsDialog(c.settings, c.view).controls
+    assert "个人战绩" not in p.atlas.toPlainText() and "用过" not in p.atlas.toPlainText()
+    p.action(QUrl("local:view/1045"))
+    assert "个人记录" not in p.atlas.toPlainText() and "用过" not in p.atlas.toPlainText()
+    for verb in ("undo", "win", "loss"):
+        p.action(QUrl(f"local:{verb}/0"))
+    assert not p.j.path.exists()
+
+
+def test_old_history_option_is_ignored_without_resetting_other_settings(control):
+    import json
+    c = control
+    path = c.settings.path.with_name("display.json")
+    old = dict(history=True, card_anchor="above", size=110, shop_align="left",
+               shop_size="small", tab_side="left", auto_program_update=False,
+               report_enabled=True, report_games=20)
+    path.write_text(json.dumps(old), encoding="utf-8")
+    settings = SettingsDialog(c.settings, c.view)
+    settings.accept()
+    expected = {k: v for k, v in old.items() if k != "history"}
+    for saved in (json.loads(path.read_bytes()), read_options(c.settings)):
+        assert "history" not in saved
+        assert {k: saved[k] for k in expected} == expected
 
 
 def test_atlas_preference_and_settings(control):
@@ -127,12 +140,15 @@ def test_atlas_preference_and_settings(control):
     assert "屏蔽首选" in p.atlas.toPlainText()
     settings = SettingsDialog(c.settings, c.view)
     settings.controls["compact"].setChecked(True)
-    settings.controls["x"].setValue(-45)
+    for key in ("card_anchor", "shop_align", "shop_size", "tab_side"):
+        settings.controls[key].setCurrentIndex(2 if key == "shop_size" else 1)
     settings.speed.setCurrentIndex(0)
     settings.accept()
     c.view.options = read_options(c.settings)
     c.apply_settings()
-    assert c.cards[0].options["x"] == -45 and c.cards[0].options["compact"]
+    assert c.shop_overlay.options["shop_align"] == "left" and c.detail.side == "left"
+    assert c.shop_overlay.options["shop_size"] == "large"
+    assert c.cards[0].options["card_anchor"] == "above" and c.cards[0].options["compact"]
     assert c.vision.interval == .16
     c.toggle_overlays()
     assert c.overlays_hidden and c.vision.context is None

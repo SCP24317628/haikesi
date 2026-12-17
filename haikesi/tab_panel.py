@@ -19,8 +19,13 @@ _TIERS = {
 }
 
 
-def panel_rect(game: win.Rect, height: int, *, blocked=()) -> win.Rect | None:
+def panel_rect(game: win.Rect, height: int, *, blocked=(), side="right") -> win.Rect | None:
     """Fit the largest readable panel outside the scoreboard, shop and minimap."""
+    if side == "left":
+        def mirror(r):
+            return win.Rect(game.left + game.right - r.right, r.top, r.width, r.height)
+        target = panel_rect(game, height, blocked=[mirror(r) for r in blocked if r])
+        return mirror(target) if target else None
     shop = shop_rect(game)
     if not shop or height <= 0:
         return None
@@ -84,6 +89,7 @@ class TabPanel(_ShopWindow):
         super().__init__("tab-guide", "本局速览")
         self._key = None
         self._icons = {}
+        self.side = "right"
         self._height = 0
 
     def _base_size(self):
@@ -109,7 +115,7 @@ class TabPanel(_ShopWindow):
             self._key = None
             self.hide()
             return
-        target = panel_rect(rect, self._height, blocked=blocked)
+        target = panel_rect(rect, self._height, blocked=blocked, side=self.side)
         if target:
             self._place(target, changed)
         else:

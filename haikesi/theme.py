@@ -367,11 +367,6 @@ def sigil(kind, size):
                 p.rotate(45)
                 stroke([(0,12),(0,18)],gold,4.5)
             p.restore()
-        elif kind == "past":
-            p.translate(32,32)
-            ring(p,16,color,2.7,-157,309)
-            stroke([(0,-10),(0,0),(8,4)],gold,3.5)
-            stroke([(-19,-13),(-14,-6),(-7,-13)],gold,2.5)
         elif kind == "update":
             p.translate(32,32)
             for _ in range(2):

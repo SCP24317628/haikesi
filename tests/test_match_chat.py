@@ -333,6 +333,6 @@ def test_report_blocked_when_editing_or_conflicted(playing,monkeypatch):
     c.chat_guard.editing=False
     monkeypatch.setattr(HotkeyFilter,"register",lambda key,name:key is not c.match_key)
     c.apply_settings()
-    assert "F6" not in c.view.hotkey_hint.text() and c.view.shortcut_conflicts == ["F6"]
+    assert not hasattr(c.view, "hotkey_hint") and c.view.shortcut_conflicts == ["F6"]
     c.match_key.callback()
     assert not playing.pending and not playing.submit.called

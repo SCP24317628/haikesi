@@ -17,6 +17,7 @@ from .vision import window as win
 
 
 _WIDTH, _HEIGHT = 1260, 102
+_ICONS = (840, 46)
 _LIST_WIDTH, _LIST_HEADER, _LIST_ROW, _LIST_FOOTER = 244, 69, 72, 34
 _GOLD = "#f2ce89"
 _MUTED = "#a5bfd2"
@@ -70,13 +71,27 @@ def shop_guide(store, hero_id: str) -> Guide | None:
     return Guide(Item(hero.get("name") or hero["alias"], hero.get("icon", ""), hero_id), start, tuple(sets))
 
 
-def shop_rect(game: win.Rect) -> win.Rect | None:
-    """Place the strip in physical client pixels, including on left-hand monitors."""
+def _strip_layout(game, options, bounds):
+    """Reserve the measured top gap. Lose text before obscuring the shop."""
     if game.width < 32 or game.height < 32:
-        return None
-    scale = min((game.width - 16) / _WIDTH, game.height / 680, max(.8, game.height / 1080))
-    width, height = round(_WIDTH * scale), round(_HEIGHT * scale)
-    return win.Rect(game.left + (game.width - width) // 2, game.top + round(5 * scale), width, height)
+        return None, False
+    ratio = {"small": .80, "large": 1.10}.get(options.get("shop_size"), 1.)
+    desired = max(.8, game.height / 1080) * ratio
+    inset = max(2, round(5 * desired))
+    room = (bounds.top if bounds else game.bottom) - game.top - 2*inset
+    for compact, (w, h) in enumerate(((_WIDTH, _HEIGHT), _ICONS)):
+        scale = min((game.width - 16) / w, game.height / 680, desired, room / h)
+        if bounds and scale < (.60 if compact else .72) * max(.8, game.height / 1080):
+            continue
+        width, height = round(w * scale), round(h * scale)
+        space = game.width - width
+        x = {"left": 8, "right": space-8}.get(options.get("shop_align"), space//2)
+        return win.Rect(game.left+x, game.top+inset, width, height), bool(compact)
+    return None, False
+
+
+def shop_rect(game: win.Rect, *, options=None, bounds=None) -> win.Rect | None:
+    return _strip_layout(game, options or {}, bounds)[0]
 
 
 class _ShopWindow(PassiveOverlay):
@@ -148,7 +163,7 @@ class DestinyList(_ShopWindow):
     def _base_size(self):
         return _LIST_WIDTH, _LIST_HEADER + len(self.rows) * _LIST_ROW + _LIST_FOOTER
 
-    def present(self, game, hero, rows):
+    def present(self, game, hero, rows, bounds=None):
         changed = self.rows is not rows or self.hero != hero
         self.hero, self.rows = hero, rows
         w, h = self._base_size()
@@ -156,7 +171,17 @@ class DestinyList(_ShopWindow):
         scale = min(max(.80, game.height / 1080), game.width * .19 / w, game.height * .46 / h)
         inset = max(1, round(14 * scale))
         top = game.top + round(.235 * game.height)
-        target = win.Rect(game.left + inset, top, round(w * scale), round(h * scale))
+        left = game.left + inset
+        if bounds:
+            room = bounds.left - game.left - inset*2
+            if room < w*.55:
+                room = game.right - bounds.right - inset*2
+                left = game.right - inset - min(round(w*scale), room)
+            scale = min(scale, room/w)
+            if scale < .55:
+                self.hide()
+                return
+        target = win.Rect(left, top, round(w * scale), round(h * scale))
         self._place(target, changed)
 
     def _draw(self, p, text, icon):
@@ -201,6 +226,9 @@ class ShopOverlay(_ShopWindow):
     def __init__(self, *, pure_mode=False, hint=False):
         super().__init__("destiny" if hint else "shop", "命运首件" if hint else "商店出装参考")
         self.hint = hint
+        self.shop_bounds = None
+        self.options = {}
+        self._icons_only = False
         self._key = self._guide = self._game_rect = None
         self._context = {}
         self._selected = []
@@ -224,7 +252,7 @@ class ShopOverlay(_ShopWindow):
             if confirmed != self._selected or inferred != self._inferred:
                 self._selected, self._inferred = confirmed, inferred
                 self._destiny = None
-                if self._key and self.isVisible():
+                if self._key and self._game_rect:
                     self._load_destiny(*self._key[:2])
                     if self.hint:
                         if not self._destiny:
@@ -274,12 +302,19 @@ class ShopOverlay(_ShopWindow):
         side = self.destiny_list
         if side is None:
             return
-        if not self._destiny or not self.isVisible() or not self._game_rect:
+        if not self._destiny or not self._game_rect:
             side.hide()
             return
         side.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen,
                           self.testAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen))
-        side.present(self._game_rect, self._guide.hero.name, self._destiny)
+        side.present(self._game_rect, self._guide.hero.name, self._destiny, self.shop_bounds)
+
+    def hide(self):
+        # A very tall shop may leave room for Destiny only.
+        if self.destiny_list:
+            self.destiny_list.hide()
+        self._game_rect = None
+        super().hide()
 
     def hideEvent(self, event):
         if self.destiny_list:
@@ -315,14 +350,15 @@ class ShopOverlay(_ShopWindow):
             self._load_icon(store, icon)
 
     def present(self, store, hero_id: str, game_rect: win.Rect):
-        target = shop_rect(game_rect)
-        if not target or not hero_id:
+        target, compact = _strip_layout(game_rect, self.options, self.shop_bounds)
+        if not hero_id or min(game_rect.width, game_rect.height) < 32:
             self.hide()
             return
         visible = self.isVisible()
         try:
             key = (store, hero_id, *(store.metadata(k).get("sha256") for k in ("hero_" + hero_id, "items", "heroes")))
-            changed = key != self._key
+            changed = key != self._key or compact != self._icons_only
+            self._icons_only = compact
             if changed:
                 if self.hint:
                     # The post-pick notice works even if 101 has no build for this hero.
@@ -351,11 +387,16 @@ class ShopOverlay(_ShopWindow):
             width = round(w * scale)
             target = win.Rect(game_rect.left + (game_rect.width - width) // 2,
                               game_rect.top + round(56 * scale), width, round(h * scale))
+        if target:
+            self._place(target, changed)
+        elif visible:
+            super().hide()
         self._game_rect = game_rect
-        self._place(target, changed)
         self._sync_list()
 
     def _base_size(self):
+        if self._icons_only and not self.hint:
+            return _ICONS
         return (182 + 228 * len(self._destiny or ()), 76) if self.hint else (_WIDTH, _HEIGHT)
 
     def _draw(self, p, text, icon):
@@ -375,6 +416,13 @@ class ShopOverlay(_ShopWindow):
                 suffix = "  小样本" if row["low_sample"] else "  跨期" if row["pooled"] else ""
                 text(f'{style}胜率 {row["win_rate"]:.2%}{suffix}', x+70, 51, 148, 15,
                      _GOLD if row["low_sample"] else "#83ebca")
+            return
+        if self._icons_only:
+            for i, (_, row) in enumerate(guide.sets):
+                x = 280*i
+                text(str(i+1), x+4, 23, 28, 20, _GOLD, center=True, bold=True)
+                for j, item in enumerate(row):
+                    icon(item, x+34+40*j, 23, 34)
             return
         advice = self._advice
         divider = 404 if advice else 286

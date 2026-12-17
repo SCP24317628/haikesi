@@ -392,7 +392,7 @@ def diagnostics(report_path: Path | None, screenshot_path: Path | None, verify_f
                                                     "detail_lines": len(message.splitlines())}
                 # Render the actual pure guide without registering a shortcut,
                 # creating a game connection or relying on captured frames.
-                if any(key in pages.draft.report_status.text() + view.hotkey_hint.text()
+                if any(key in pages.draft.report_status.text()
                        for key in ("F6", "F7", "F8")):
                     raise ValueError("主窗口出现额外按键提示")
                 from .match_report import format_match_report
@@ -522,12 +522,12 @@ def diagnostics(report_path: Path | None, screenshot_path: Path | None, verify_f
                     "pages": 3}
                 view.set_hero("157")
                 report["checks"]["player_ui"] = {"home": True, "guide": True, "settings": True, "hero_search": queries}
-                for page in (pages.draft, pages.current.parentWidget(), pages.atlas.parentWidget(), pages.past.parentWidget()):
+                for page in (pages.draft, pages.current.parentWidget(), pages.atlas.parentWidget()):
                     view.tabs.setCurrentWidget(page)
                     app.processEvents()
                     if not page.isVisible() or page.grab().isNull():
                         raise ValueError("功能页面离线渲染失败")
-                report["checks"]["companion"] = {"pages": 4, "missing_titles": len(pages.missing)}
+                report["checks"]["companion"] = {"pages": 3, "missing_titles": len(pages.missing)}
                 view.tabs.setCurrentIndex(view.rating_tab)
                 app.processEvents()
                 names = [name.text() for _, name in view.top_picks.cells if name.text()]
@@ -628,7 +628,26 @@ def main(argv=None) -> int:
             view.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, False)
         else:
             view.show()
-        return app.exec()
+        from . import updater
+        from .program_update import ProgramUpdate
+        program = None
+        if not args.offline and updater.installed_dir():
+            program = controller.program_update = ProgramUpdate(controller)
+            app.aboutToQuit.connect(program.stop)
+            program.start()
+        result = app.exec()
+        if program and program.handoff and result == 0:
+            path, release, minimized = program.handoff
+            if mutex:
+                kernel.CloseHandle(mutex)
+                mutex = None
+            try:
+                updater.launch_upgrade(path, release, minimized)
+                updater.append_log(directory, "automatic", release.number)
+            except (OSError, updater.UpdateError):
+                updater.append_log(directory, "failed", release.number)
+                QMessageBox.warning(None, "更新暂停", "未能启动安装。请重新打开助手，原版本仍可使用。")
+        return result
     finally:
         if mutex:
             kernel.CloseHandle(mutex)

@@ -113,6 +113,22 @@ def _exercise(app, store, case, masks):
                 visible("145", bounds)
         shop.set_context(inferred=False)
         hidden()
+        shop.set_context(selected=["3081"])
+        for top in (152, 70, 40, 30, 0, 152):
+            shop.shop_bounds = Rect(110, top, 1250, 812)
+            shop.present(store, "145", game)
+            side = shop.destiny_list
+            _pixels(side)
+            assert side._presented_rect.left > shop.shop_bounds.right
+            if top >= 40:
+                _pixels(shop)
+                assert shop._icons_only == (top < 152)
+                assert shop._presented_rect.bottom < top
+            else:
+                assert not shop.isVisible()
+            if not top:
+                shop.hide()
+                hidden()
     else:
         # An offer seen in the live snapshot is not a selected augment.
         data = {"activePlayer": {"riotId": "local#1", "augmentChoices": [3081, 1344, 1388]},

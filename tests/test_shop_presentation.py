@@ -67,11 +67,9 @@ if __name__ == "__main__":
     overlay.show()
     app.processEvents()
     assert (view.width(), view.height()) == (900, 650)
-    assert view.hotkey_hint.width() >= view.hotkey_hint.sizeHint().width()
-    assert all(word in view.hotkey_hint.text() for word in ("按住 Tab", "P"))
-    assert not any(word in view.hotkey_hint.text() for word in ("F12", "F7", "F6", "F8", "Ctrl"))
-    view.options["report_enabled"] = False
-    assert "F6" not in view.shortcut_text() and "按住 Tab" in view.shortcut_text()
+    from PySide6.QtWidgets import QLabel
+    assert not hasattr(view, "hotkey_hint")
+    assert not any("按住 Tab 速览" in w.text() for w in view.findChildren(QLabel))
     assert view.tabs.tabText(0) == "英雄优选与加点"
     assert view.tabs.tabText(0) in overlay.windowTitle()
     assert all(word in view.data_info.toPlainText() for word in ("AramHex", "ARAMKit", "效果推断"))

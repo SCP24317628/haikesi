@@ -178,7 +178,8 @@ def environment_report(directory: Path, settings=None, capture_status=None, stor
         "state_directory_writable": _writable(directory),
         "temp_directory_writable": temp_ok, "temp_free_gib": space,
         "process_integrity": INTEGRITY_NAMES.get(level, "未知"),
-        "update_integrity_ok": level is not None and 0x2000 <= level < 0x3000,
+        "update_integrity_ok": bool((level is not None and 0x2000 <= level < 0x3000)
+                                    or (installed and updater.installed_dir())),
         "game_path_configured": bool(value), "game_path_valid": game is not None,
         "capture": _capture_summary(capture_status), "network_involved": False,
         "models_present": models, "local_data_available": data_ok,
@@ -200,7 +201,7 @@ def describe(report):
     if available is not None:
         checks.append(("推荐数据", "英雄、强化和装备资料可用" if available else "资料不完整，请回到主窗口点「更新数据」"))
     writable = report["state_directory_writable"]
-    checks.append(("本机保存", "可以保存设置和战绩" if writable else "无法保存设置和战绩，请检查可用空间或重新安装助手"))
+    checks.append(("本机保存", "可以保存设置和收藏" if writable else "无法保存设置和收藏，请检查可用空间或重新安装助手"))
     if report["install_label_ok"] is False:
         checks.append(("程序更新", "暂时无法安装新版，请用普通账户在本机重新安装助手。"))
     elif not report["update_integrity_ok"]:
@@ -307,6 +308,9 @@ class MaintenanceDialog(QDialog):
     def __init__(self, parent, store, directory: Path, settings, in_game, on_quit, offline=False):
         super().__init__(parent)
         self.store, self.directory, self.settings = store, Path(directory), settings
+        self.program = getattr(getattr(parent, "controller", None), "program_update", None)
+        if self.program and not parent.options["auto_program_update"]:
+            self.program = None
         self.in_game, self.on_quit, self.offline = in_game, on_quit, offline
         self._jobs = queue.SimpleQueue()
         self._handoff = threading.Lock()
@@ -347,7 +351,7 @@ class MaintenanceDialog(QDialog):
         self.cancel = _button("取消", self._stop)
         self.action = _button("检查新版", self.check_update)
         self.action.setObjectName("primary")
-        self.action.setToolTip("离线模式下无法更新程序" if offline else "在对局外检查新版本，下载和安装前都会请你确认。")
+        self.action.setToolTip("离线模式下无法更新程序" if offline else "在对局外检查新版本，确认下载后按提示升级。")
         for button in self.details, self.cancel, self.action:
             header.addWidget(button)
         layout.addLayout(header)
@@ -393,7 +397,7 @@ class MaintenanceDialog(QDialog):
         keys.setHorizontalSpacing(14)
         keys.setVerticalSpacing(9)
         for index, (key, purpose) in enumerate((
-            ("Tab", "按住看记分板，右侧显示本局速览，松开即收起"),
+            ("Tab", "按住看记分板，旁边显示本局速览，松开即收起"),
             ("P", "打开游戏商店，查看常规出装和命运首件"),
         )):
             badge = _label(key, "guideKey")
@@ -408,7 +412,7 @@ class MaintenanceDialog(QDialog):
         grid.setSpacing(12)
         for index, item in enumerate((
             ("card", "看不到强化提示？", "已暂停就点「继续识别」。\n回到游戏主画面再试。\n全屏时可试试无边框窗口。"),
-            ("shop", "没看到命运首件？", "选中后按 P 看商店左侧。\n只看到候选时不会显示。\n佛耶戈本期暂无样本。"),
+            ("shop", "没看到命运首件？", "选中后按 P 看商店两侧。\n只看到候选时不会显示。\n佛耶戈本期暂无样本。"),
             ("hero", "没认出本局英雄？", "断连时先在主窗口顶部选英雄。\n点底部「没认出英雄？」后勾选\n「手动确认海克斯大乱斗」。"),
             ("book", "已选强化没记上？", "在主窗口「本局强化」搜卡名，\n点「记为已选」。回到游戏后\n按住 Tab 看强化联动。"),
         )):
@@ -420,7 +424,7 @@ class MaintenanceDialog(QDialog):
     def _highlights(self):
         page = self._page("版本亮点")
         for item in (
-            ("battle", "本局速览", "按住 Tab 看英雄优选、下轮品质概率和强化联动。右侧空间不足时会缩小或暂时隐藏。"),
+            ("battle", "本局速览", "按住 Tab 看英雄优选、下轮品质概率和强化联动。设置里可选左侧或右侧。"),
             ("book", "五杀摇滚", "技能候选卡直接显示本英雄的持有胜率。开局和 18 级合并统计，无法据此推算出牌概率。"),
             ("hero", "命运之武器", "确认拿到后，首件提示会短暂显示 8 秒。按 P 打开商店，上方保留常规出装，左侧同时列出有记录的首件选项。"),
         ):
@@ -588,8 +592,9 @@ class MaintenanceDialog(QDialog):
                     self._reset("当前版本无需更新。", "current")
                 else:
                     self._record("found")
-                    self._manual = updater.integrity() == 0x3000
-                    next_step = "下载后可打开文件夹，手动运行安装包。" if self._manual else "下载后会再次请你确认安装。"
+                    self._manual = not self.program and updater.integrity() == 0x3000
+                    next_step = ("下载完成后，下次启动助手时自动安装。" if self.program else
+                                 "下载后可打开文件夹，手动运行安装包。" if self._manual else "下载后会再次请你确认安装。")
                     self._message(f"发现新版 v{value.number}   ·   {value.size / 1024**2:.1f} MB。{next_step}")
                     self.action.setText("确认下载")
                     self._busy(False)
@@ -597,6 +602,11 @@ class MaintenanceDialog(QDialog):
                 with self._handoff:
                     self._installer, self._pending_download = self._pending_download, None
                 self._record("verified")
+                if self.program:
+                    self._installer = None
+                    self.program.stage(self._release.number)
+                    self._reset("新版已就绪，下次启动助手时自动安装。")
+                    return
                 if self._manual:
                     self._message("安装包已验证。确认后将退出助手并打开文件夹，请双击 Haikesi-Setup.exe 安装。")
                     self.action.setText("退出并打开文件夹")
@@ -639,6 +649,10 @@ class MaintenanceDialog(QDialog):
             self._message("未能打开文件夹，请尝试重新保存。")
 
     def check_update(self):
+        if self.program and (self.program.active or self.program.staged):
+            self._message("新版已就绪，下次启动助手时自动安装。" if self.program.staged or self.program.ready
+                          else "正在后台检查或预下载新版，可以继续使用助手。")
+            return
         if self._task or self.offline:
             return
         if self._blocked():

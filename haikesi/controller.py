@@ -341,7 +341,9 @@ class VisionLoop:
                             if offer is SHOP_OPEN:
                                 guard.clear()
                                 missing_since = None
-                                self.publish(self.events.shop_open, source_ctx, source_ctx)
+                                detector = getattr(self, "shop_detector", None)
+                                bounds = detector.bounds(win.Rect(*source_ctx.geometry)) if detector else None
+                                self.publish(self.events.shop_open, source_ctx, (source_ctx, bounds))
                             elif offer is None:
                                 if shop_visible:
                                     self.publish(self.events.hidden, ctx, None)
@@ -544,13 +546,14 @@ class Controller(QObject):
 
     def apply_settings(self):
         opts = self.view.options
+        self.shop_overlay.options = opts
+        self.detail.side = opts["tab_side"]
         self.vision.interval = (.16, .10, .07)[opts["speed"]]
         for card in self.cards:
             card.options = opts
             card.setWindowOpacity(opts["opacity"] / 100)
             card._presented_rect = None
             card.update()
-        self.companion.history()
         self.companion.render()
         enabled = opts["report_enabled"] and not self.offline
         if not enabled:
@@ -632,8 +635,6 @@ class Controller(QObject):
                     self.report_status.record("hotkey_conflict")
             # The scoreboard works independently of the F6 setting or a conflict.
             self.guide_timer.start()
-        self.view.hotkey_hint.setToolTip("")
-        self.view.hotkey_hint.setText(self.view.shortcut_text())
 
     def poll_guide_keys(self):
         if self.stop.is_set():
@@ -701,6 +702,8 @@ class Controller(QObject):
         picks, qualities = (tracker.picks, tracker.qualities) if tracker else ((), None)
         overlays = (*self.cards, self.shop_overlay, self.shop_overlay.destiny_list, self.destiny_hint)
         blocked = [w._presented_rect for w in overlays if w and w.isVisible() and w._presented_rect]
+        if self.last_shop_time and self.shop_overlay.shop_bounds:
+            blocked.append(self.shop_overlay.shop_bounds)
         self.detail.present(self.store, self.active_hero, rect, picks, qualities, blocked=blocked)
         if not win.is_foreground(hwnd) or win.client_rect(hwnd) != rect or not HotkeyFilter._down(0x09):
             self.detail.hide()
@@ -1257,7 +1260,8 @@ class Controller(QObject):
         if not self.pure_mode and state.phase in SHOP_PHASES and state.is_hex:
             self.cleanup_pending = False
             self.prepare_builds()
-        if not self.checked_startup:
+        program = getattr(self, "program_update", None)
+        if not self.checked_startup and not (program and program.startup_check()):
             self.checked_startup = True
             if self.settings.get("auto_update") and self.store.due():
                 self.start_update()
@@ -1500,7 +1504,8 @@ class Controller(QObject):
             self.destiny_hint.hide()
 
     def on_shop_open(self, packet):
-        identity, revision, ctx = packet
+        identity, revision, payload = packet
+        ctx, bounds = payload if isinstance(payload, tuple) else (payload, None)
         current = self.current_context
         if (not current or current.identity() != identity or not self.vision.current_event(identity, revision)
                 or self.paused or not win.is_foreground(ctx.hwnd) or self.stop.is_set()):
@@ -1520,7 +1525,10 @@ class Controller(QObject):
             self.sync_destiny(rect)
         elif companion := getattr(self, "companion", None):
             self.shop_overlay.set_context(*companion.context(ctx.hero_id))
+        self.shop_overlay.shop_bounds = bounds
         self.shop_overlay.present(self.store, ctx.hero_id, rect)
+        if getattr(self, "detail", None) and self.detail.isVisible():
+            self.sync_tab()
 
     def on_offer(self, packet):
         identity, revision, payload = packet

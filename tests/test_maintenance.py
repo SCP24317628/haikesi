@@ -407,7 +407,7 @@ def test_player_report_separates_checks_from_system_details(tmp_path):
                   state_directory_writable=False, install_label_ok=True, update_integrity_ok=True,
                   capture={"code": "TARGET_BACKGROUND", "target_integrity": "高"})
     view = ui.describe(report)
-    for advice in ("切回游戏", "重新选择 Game 文件夹", "重新安装助手", "更新数据", "无法保存设置和战绩"):
+    for advice in ("切回游戏", "重新选择 Game 文件夹", "重新安装助手", "更新数据", "无法保存设置和收藏"):
         assert advice in view
     assert not any(word in view for word in ("Windows", "临时", "权限", "内部版本", "GB", "程序更新"))
     assert all(key in report for key in ("windows_build", "temp_free_gib", "process_integrity"))
@@ -710,6 +710,23 @@ def run_ui(directory):
             assert str(directory) not in d.status.text()
         d.close()
         assert not up.discard_download.called
+    # Installed users with automatic updates enabled only stage a manual download.
+    quit_cb.reset_mock()
+    parent.options = {"auto_program_update": True}
+    parent.controller.program_update = Mock(active=False, staged=False)
+    d = dialog(False)
+    up.check_latest = Mock(return_value=RELEASE)
+    up.download = Mock(return_value=file)
+    d.action.click()
+    wait_for(lambda: d.action.text() == "确认下载")
+    assert "下次启动" in d.status.text()
+    d.action.click()
+    wait_for(lambda: not d._task)
+    assert d.isVisible() and "下次启动" in d.status.text()
+    parent.controller.program_update.stage.assert_called_once_with(RELEASE.number)
+    quit_cb.assert_not_called()
+    d.close()
+    up.discard_download.assert_not_called()
     parent.close()
 
 

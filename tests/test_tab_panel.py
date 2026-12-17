@@ -27,6 +27,11 @@ def test_tab_reserved_areas(width, height):
         rect = panel_rect(game, content)
         assert rect and rect.left >= game.left + round(.5 * width + .66 * height)
         assert rect.right == game.right - round(12 * height / 1080)
+        mirrored = panel_rect(game, content, side="left")
+        assert mirrored.left == game.left + round(12 * height / 1080)
+        assert mirrored.width == rect.width and mirrored.top == rect.top
+        crowded = panel_rect(game, content, side="left", blocked=[mirrored])
+        assert not crowded or not _overlap(mirrored, crowded)
         assert rect.top > shop_rect(game).bottom
         assert rect.bottom <= game.bottom - round(.32 * height)
         assert abs(rect.height - content * rect.width / 224) <= .5

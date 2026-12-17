@@ -8,6 +8,7 @@ import cv2
 import numpy as np
 
 from .ocr import OCR
+from .window import Rect
 
 
 _ALL = r"(?:全部|所有)(?:装备|物品|道具)"
@@ -113,6 +114,41 @@ class ShopDetector:
         self._retry = 0.
         self._last = None
 
+    def _remember(self, frame, boxes, key):
+        self._last = (frame.shape, boxes, key)
+        h, w = frame.shape[:2]
+        # A row contains two or three consecutive tabs. Estimate HUD scale from
+        # their centres, then look for the long gold rim above the captions.
+        centers = [(x0+x1)/2 for x0, _, x1, _ in boxes]
+        unit = min(1.6*h, max(.55*h, (centers[-1]-centers[0]) / (.165*(len(boxes)-1))))
+        cy = (boxes[0][1]+boxes[0][3]) / 2
+        y0 = max(0, int(cy-.085*unit))
+        strip = frame[y0:boxes[0][1]]
+        gold = cv2.inRange(strip, (15, 50, 72), (152, 212, 255))
+        gold[strip[:,:,2] <= strip[:,:,0]] = 0
+        edges = np.flatnonzero(np.count_nonzero(gold, axis=1) >= .62*unit)
+        if len(edges):
+            top = y0 + int(edges[0])
+            xs = np.flatnonzero(gold[edges[0]])
+            left, right = int(xs[0]), int(xs[-1])+1
+        else:
+            top = int(cy - .048*unit)
+            # With two tabs the first caption may be missing.
+            left = int(centers[0] - (.35 if len(boxes)==2 else .19)*unit)
+            right = int(centers[0] + .94*unit)
+        pad = max(3, round(.006*h))
+        self._bounds = (max(0, left-pad), max(0, top-pad), min(w, right+pad),
+                        min(h, round(cy+.75*unit)))
+        return True
+
+    def bounds(self, game: Rect) -> Rect | None:
+        if self._last is None:
+            return None
+        h, w = self._last[0][:2]
+        left, top, right, bottom = self._bounds
+        return Rect(game.left + round(left*game.width/w), game.top + round(top*game.height/h),
+                    round((right-left)*game.width/w), round((bottom-top)*game.height/h))
+
     def scan(self, frame: np.ndarray, ocr: OCR) -> bool:
         if (not isinstance(frame, np.ndarray) or frame.dtype != np.uint8 or frame.ndim != 3
                 or frame.shape[2] != 3 or min(frame.shape[:2]) < 320):
@@ -140,8 +176,7 @@ class ShopDetector:
             key = _key(strip)
             if key in self._known:
                 if self._known[key]:
-                    self._last = (frame.shape, boxes, key)
-                    return True
+                    return self._remember(frame, boxes, key)
             elif pending is None:
                 pending = (key, strip, boxes)
         now = time.monotonic()
@@ -156,6 +191,6 @@ class ShopDetector:
             del self._known[next(iter(self._known))]
         self._known[key] = found
         if found:
-            self._last = (frame.shape, boxes, key)
+            self._remember(frame, boxes, key)
         self._retry = 0 if found else now + .18
         return found

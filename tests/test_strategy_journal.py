@@ -1,11 +1,11 @@
-"""Offline advice and match history. Only bundled data and temporary saves are used."""
+"""Offline advice and transient match state. Only bundled data and temporary saves are used."""
 import json
 from itertools import product
 
 import pytest
 
 from haikesi.data import DataStore
-from haikesi.journal import Journal, stats
+from haikesi.journal import Journal
 from haikesi.runtime import resources
 from haikesi.strategy import CONFLICTS, LINKS, STYLES, Strategy, review
 
@@ -151,113 +151,86 @@ def test_skill_rounds_bypass_all_ordinary_preferences(store, strategy, hero, ids
     assert winners(rows) == expected and rows == original
 
 
-def test_save_only_contains_preferences_and_completed_anonymous_matches(tmp_path, monkeypatch):
+def test_save_only_contains_preferences(tmp_path):
     j = Journal(tmp_path)
     j.preferences.update({"1041": "star", "1030": "boost", "1004": "block"})
-    j.enter(("private-install-path", "game-id"), "99", playing=True, enabled=True)
+    j.enter(("private-install-path", "game-id"), "99")
     j.last_choices = ["1030", "1041", "1004"]
     j.change("1030")
     j.live({"riotId": "player#private", "enemies": ["22"], "gold": 1200, "result": "win",
             "items": ["1004", "1004"], "augments": ["1041", "1030"]})
     j.save()
-    path = tmp_path / "journal.json"
-    assert json.loads(path.read_bytes()) == {"preferences": j.preferences, "history": []}
-    monkeypatch.setattr("haikesi.journal.time.time", lambda: 1_800_000_000)
-    j.finish(enabled=True)
-    history = [{"hero": "99", "picks": ["1041", "1030"], "items": ["1004", "1004"],
-                "result": "win", "at": 1_800_000_000}]
-    assert json.loads(path.read_bytes()) == {"preferences": j.preferences, "history": history}
+    assert json.loads(j.path.read_bytes()) == {"preferences": j.preferences}
+    j.clear_current()
+    assert list(tmp_path.iterdir()) == [j.path]
     restored = Journal(tmp_path)
-    assert restored.history == history and restored.preferences == j.preferences
-    assert restored.key is None and not restored.picks
+    assert restored.preferences == j.preferences and not restored.picks and restored.key is None
 
 
-def test_reconnect_preserves_selection_and_switching_games_flushes_only_once(tmp_path):
+def test_reconnect_keeps_picks_switching_games_forgets_them(tmp_path):
     j = Journal(tmp_path)
-    j.enter("first", "99", playing=True, enabled=True)
+    j.enter("first", "99")
     j.change("1030")
     j.change("1030")
     j.live({"augments": ["1058"], "items": ["3003"], "result": "win"})
-    j.enter("first", "99", playing=False, enabled=True)
-    j.live({"items": [], "gold": None, "augments": [], "result": ""})
-    assert not j.history and j.played and j.items == ["3003"] and j.result == "win"
+    j.enter("first", "99")
+    j.live({"augments": []})
     j.change("1058", remove=True)
     assert j.picks == ["1058", "1030"]
     j.change("1030", remove=True)
-    j.enter("first", "99", playing=True, enabled=True)
     j.last_choices = ["1048", "1041", "1011"]
-    j.enter("second", "99", playing=True, enabled=True)
-    assert not (j.picks or j.automatic or j.last_choices or j.items or j.result)
-    j.finish(enabled=True)
-    j.finish(enabled=True)
+    j.enter("second", "99")
+    assert not (j.picks or j.automatic or j.last_choices)
+    j.clear_current()
     j.live({"augments": ["1011"], "result": "loss"})
     j.change("1011")
-    assert not j.picks and not j.result
-    assert [(g["picks"], g["result"]) for g in Journal(tmp_path).history] == [([], ""), (["1058"], "win")]
+    assert not j.picks and not list(tmp_path.iterdir())
 
 
 def test_live_replacement_only_keeps_manual_supplements(tmp_path):
     j = Journal(tmp_path)
-    j.enter("match", "51", True, True)
+    j.enter("match", "51")
     j.change("1041")
     j.live({"augments": ["1045", "1092"]})
     j.live({"augments": ["1036", "1092"]})
     assert j.picks == ["1036", "1092", "1041"]
 
 
-def test_hero_correction_discards_prior_context_and_verified_empty_inventory_clears_items(tmp_path):
+def test_hero_correction_discards_prior_context(tmp_path):
     j = Journal(tmp_path)
-    j.enter("game", "50", playing=True, enabled=True)
-    j.live({"items": ["3003"], "augments": ["1030"]})
-    j.enter("game", "99", playing=True, enabled=True)
-    assert not j.history and not j.picks and not j.items
-    j.live({"items": ["3084"]})
-    j.live({"items": [], "gold": 0})
-    j.finish(enabled=True)
-    assert [(g["hero"], g["items"]) for g in j.history] == [("99", [])]
+    j.enter("game", "50")
+    j.live({"augments": ["1030"]})
+    j.enter("game", "99")
+    assert not j.picks and not j.automatic and not j.path.exists()
 
 
-@pytest.mark.parametrize("hero,playing,enabled", [
-    ("99", False, True), ("99", True, False), ("private-name#123", True, True),
-    ("0", True, True), ("９９", True, True), (True, True, True),
-])
-def test_aborted_disabled_or_invalid_hero_games_are_discarded(tmp_path, hero, playing, enabled):
+@pytest.mark.parametrize("result", ["win", "loss", "", None])
+def test_completed_games_never_create_files(tmp_path, result):
     j = Journal(tmp_path)
-    j.enter("game", hero, playing=playing, enabled=enabled)
-    j.change("1041")
-    j.finish(enabled=enabled)
-    assert not j.history and not j.picks and not j.path.exists()
+    for game in range(5):
+        j.enter(str(game), "99")
+        j.change("1041")
+        j.live({"augments": ["1030"], "items": ["3003"], "result": result})
+        j.clear_current()
+    assert not list(tmp_path.iterdir())
 
 
-def test_unknown_outcomes_count_as_games_but_never_as_losses(tmp_path):
+def test_legacy_preferences_survive_without_changing_old_matches(tmp_path):
+    old = tmp_path / "journal.json"
+    payload = {"preferences": {"1007": "star", "0": "boost", "22": [], "23": "junk"},
+               "history": [None, {"hero": "99", "result": "win", "picks": ["1007"]}]}
+    raw = json.dumps(payload).encode()
+    old.write_bytes(raw)
     j = Journal(tmp_path)
-    for i, (hero, result) in enumerate([("99", "win"), ("99", "loss"), ("99", ""), ("50", "unknown")]):
-        j.enter(str(i), hero, playing=True, enabled=True)
-        j.live({"result": result, "augments": ["1041" if hero == "99" else "1030"]})
-        j.finish(enabled=True)
-    saved = Journal(tmp_path)
-    assert stats(saved.history, "hero") == {"99": (3, 1, 2), "50": (1, 0, 0)}
-    assert stats(saved.history, "picks") == {"1041": (3, 1, 2), "1030": (1, 0, 0)}
-    saved.history[0]["result"] = "win"
-    saved.save()
-    assert stats(Journal(tmp_path).history, "picks")["1030"] == (1, 1, 1)
-    saved.history[0]["result"] = ""
-    assert stats(saved.history, "picks")["1030"] == (1, 0, 0)
-
-
-def test_invalid_entries_are_sanitized_before_resave(tmp_path):
-    path = tmp_path / "journal.json"
-    payload = {"account": "private", "preferences": {"1007": "star", "0": "boost", "22": [], "23": "junk"},
-               "history": [None, {"hero": "player"}, {"hero": "099"}, {"hero": True},
-                           {"hero": "99", "riotId": "private", "picks": ["1041", "1041", "x", "１", 7, False],
-                            "items": "3003", "at": True, "result": "victory"}]}
-    path.write_text(json.dumps(payload), encoding="utf-8")
-    j = Journal(tmp_path)
+    assert j.preferences == {"1007": "star"} and not hasattr(j, "history")
+    assert not j.path.exists()
+    j.enter("new", "51")
+    j.change("1030")
+    j.clear_current()
+    j.preferences.clear()
     j.save()
-    assert json.loads(path.read_bytes()) == {
-        "preferences": {"1007": "star"},
-        "history": [{"hero": "99", "picks": ["1041"], "items": [], "at": 0, "result": ""}],
-    }
+    assert json.loads(j.path.read_bytes()) == {"preferences": {}}
+    assert not Journal(tmp_path).preferences and old.read_bytes() == raw
 
 
 @pytest.mark.parametrize("raw", [b"{", b"[]", b'{"history":"bad","preferences":[]}',
@@ -267,38 +240,33 @@ def test_bad_save_is_ignored_without_overwriting_it(tmp_path, raw):
     path = tmp_path / "journal.json"
     path.write_bytes(raw)
     j = Journal(tmp_path)
-    assert not j.history and not j.preferences and path.read_bytes() == raw
+    assert not j.preferences and path.read_bytes() == raw
 
 
-def test_load_and_finish_keep_only_the_latest_300_games_and_bound_lists(tmp_path):
-    path = tmp_path / "journal.json"
-    path.write_text(json.dumps({"history": [{"hero": "99", "at": i} for i in range(302, 0, -1)]}),
-                    encoding="utf-8")
+def test_live_and_manual_picks_are_bounded(tmp_path):
     j = Journal(tmp_path)
-    assert len(j.history) == 300 and j.history[-1]["at"] == 3
-    j.enter("new", "50", playing=True, enabled=True)
+    j.enter("new", "50")
     ids = [str(i) for i in range(1000, 1020)]
     for aid in ids:
         j.change(aid)
-    j.live({"items": ids})
-    j.finish(enabled=True)
-    games = Journal(tmp_path).history
-    assert len(games) == 300 and games[-1]["at"] == 4
-    assert games[0]["hero"] == "50" and games[0]["picks"] == games[0]["items"] == ids[:12]
+    assert j.picks == ids[:12]
+    j.live({"augments": ids[::-1]})
+    assert j.picks == ids[::-1][:12]
+    assert not list(tmp_path.iterdir())
 
 
-def test_failed_save_retains_match_for_retry(tmp_path, monkeypatch):
+def test_failed_save_retains_preferences_for_retry(tmp_path, monkeypatch):
     def unavailable(*args):
         raise PermissionError
 
     j = Journal(tmp_path)
-    j.enter("game", "99", playing=True, enabled=True)
+    j.preferences["1007"] = "star"
     with monkeypatch.context() as m:
         m.setattr("haikesi.journal.atomic_json", unavailable)
-        j.finish(enabled=True)
-    assert j.dirty and len(j.history) == 1 and not j.path.exists()
+        j.save()
+    assert j.dirty and not j.path.exists()
     j.save()
-    assert not j.dirty and Journal(tmp_path).history == j.history
+    assert not j.dirty and Journal(tmp_path).preferences == j.preferences
 
 
 def test_effect_notes_cover_known_cards_and_missing_effects_use_hero_ranks(store, strategy):

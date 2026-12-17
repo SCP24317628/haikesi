@@ -8,7 +8,8 @@ from html import escape
 from pathlib import Path
 
 from PySide6.QtCore import Qt, Signal, QTimer, QAbstractNativeEventFilter, QRectF, QSize, QUrl
-from PySide6.QtGui import QIcon, QPixmap, QFont, QColor, QPainter, QPen, QLinearGradient, QDesktopServices
+from PySide6.QtGui import (QIcon, QPixmap, QFont, QColor, QPainter, QPen, QLinearGradient,
+                           QDesktopServices, QPainterPath, QBrush)
 from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QFrame, QLabel,
     QPushButton, QVBoxLayout, QHBoxLayout, QComboBox, QTabWidget, QTextBrowser,
     QTableWidget, QTableWidgetItem, QHeaderView, QDialog, QCheckBox,
@@ -29,13 +30,20 @@ from .recommendation import hero_matches, match_label
 from .runtime import percent, data_date
 from .draft_chat import KEY as REPORT_KEY, COACH_KEY, OPPONENT_KEY, SAMPLES
 
-TIER_COLORS = {"S": "#ff7078", "A": "#f6c35d", "B": "#68df9c", "C": "#c3cedd", "D": "#9ba9bb"}
+TIER_COLORS = {"S": "#ff465d", "A": "#ffca54", "B": "#36eea4", "C": "#c4d8ef", "D": "#9ba9bb"}
 DETAIL_TITLE = "英雄优选与加点"
-OPTIONS = {"size": 100, "opacity": 100, "font": 100, "x": 0, "y": 0,
-           "compact": False, "history": True, "tray": False, "speed": 1,
-           "report_enabled": True, "report_games": 50}
+CHOICES = {
+    "card_anchor": {"title": "标题上方（原位置）", "above": "整张卡片上方"},
+    "shop_align": {"center": "顶部居中", "left": "顶部靠左", "right": "顶部靠右"},
+    "shop_size": {"small": "小号", "medium": "标准", "large": "稍大"},
+    "tab_side": {"right": "计分板右侧", "left": "计分板左侧"},
+}
+OPTIONS = {"size": 100, "opacity": 100, "font": 100, "card_anchor": "title",
+           "shop_align": "center", "shop_size": "medium", "tab_side": "right",
+           "compact": False, "tray": False, "speed": 1,
+           "auto_program_update": True, "report_enabled": True, "report_games": 50}
 RANGES = {"size": (70, 135), "opacity": (40, 100), "font": (85, 120),
-          "x": (-500, 500), "y": (-400, 400), "speed": (0, 2)}
+          "speed": (0, 2)}
 
 
 def read_options(settings):
@@ -43,6 +51,8 @@ def read_options(settings):
     values = dict(OPTIONS)
     for key, default in OPTIONS.items():
         value = data.get(key)
+        if key in CHOICES and (not isinstance(value, str) or value not in CHOICES[key]):
+            continue
         if key == "report_games" and value not in SAMPLES:
             continue
         if type(value) is type(default) and (key not in RANGES or RANGES[key][0] <= value <= RANGES[key][1]):
@@ -73,15 +83,105 @@ def pick_text(row):
     return tier, name, f"{scope}  第 {rank} 名"
 
 
+def draw_grade(p, tier, x, y, radius):
+    """Draw a beveled emblem, including real +/- variants without clipping."""
+    p.save()
+    p.setRenderHint(QPainter.RenderHint.Antialiasing)
+    p.translate(x, y)
+    p.scale(radius / 26, radius / 26)
+    color = tier_color(tier)
+    glow = QColor(color)
+    glow.setAlpha(125)
+    halo(p, 0, 0, 34, glow)
+    face = QLinearGradient(-8, -22, 6, 22)
+    face.setColorAt(0, color.darker(210))
+    face.setColorAt(.48, QColor("#0b1627"))
+    face.setColorAt(1, color.darker(315))
+    p.setBrush(face)
+    p.setPen(QPen(color, 1.6))
+    p.drawPolygon(poly([(-26, 0), (-13,-22), (13,-22), (26,0), (13,22), (-13,22)]))
+    p.setPen(QPen(color.lighter(150), 2))
+    p.drawPolyline(poly([(-21,0), (-11,-18), (-4,-18)]))
+    p.drawPolyline(poly([(21,0), (11,18), (4,18)]))
+    font = QFont("Arial")
+    font.setWeight(QFont.Weight.Black)
+    font.setItalic(True)
+    font.setPixelSize(34 if len(tier) == 1 else 25)
+    path = QPainterPath()
+    path.addText(0, 0, font, tier)
+    path.translate(-path.boundingRect().center())
+    ink = QLinearGradient(0, -13, 0, 13)
+    ink.setColorAt(0, QColor("#ffffff"))
+    ink.setColorAt(.48, color.lighter(120))
+    ink.setColorAt(.52, color)
+    ink.setColorAt(1, color.lighter(110))
+    p.setPen(QPen(color, .55))
+    p.setBrush(QBrush(ink))
+    p.drawPath(path)
+    p.restore()
+
+
+class LayoutPreview(QWidget):
+    """Miniatures use the same anchors and size limits as the live overlays."""
+    def __init__(self):
+        super().__init__()
+        self.options = dict(OPTIONS)
+        self.setMinimumHeight(165)
+        self.setAccessibleName("商店与计分板位置预览")
+
+    def paintEvent(self, event):
+        from .shop_overlay import shop_rect
+        from .tab_panel import panel_rect
+        from .vision.window import Rect
+        game = Rect(0, 0, 1920, 1080)
+        size = min((self.width()-18)/3840, (self.height()-34)/1080)
+        board = Rect(270, 170, 1380, 674)
+        shop = Rect(410, 172, 1100, 774)
+        with QPainter(self) as p:
+            p.setRenderHint(QPainter.RenderHint.Antialiasing)
+            for i, (title, base, target) in enumerate((
+                    ("装备推荐", shop, shop_rect(game, options=self.options, bounds=shop)),
+                    ("本局速览", board, panel_rect(game, 570, side=self.options["tab_side"])))):
+                cx = self.width() * (.25 + i * .5)
+                y = (self.height() - 1080 * size + 30) / 2
+                p.setPen(QColor("#f0d59f"))
+                p.drawText(QRectF(cx-110, y-30, 220, 26), Qt.AlignmentFlag.AlignCenter, title)
+                p.save()
+                p.translate(cx-960*size, y)
+                p.scale(size, size)
+                def block(rect, edge, fill):
+                    p.setPen(QPen(QColor(edge), 7))
+                    p.setBrush(QColor(fill))
+                    p.drawRect(QRectF(rect.left, rect.top, rect.width, rect.height))
+                block(game, "#345466", "#061522")
+                block(base, "#957845", "#122b39")
+                for row in range(5):
+                    for col in range(2):
+                        left = base.left + 44 + col * base.width // 2
+                        top = base.top + 66 + row * 119
+                        p.fillRect(left, top, 80, 80, QColor("#507689"))
+                        p.fillRect(left+110, top+12, base.width//2-220, 18, QColor("#839eb0"))
+                        p.fillRect(left+110, top+50, base.width//2-306, 14, QColor("#375666"))
+                if target:
+                    block(target, "#78f1eb", "#146070")
+                    n = 5 if i else 18
+                    for j in range(n):
+                        cell = (target.height if i else target.width) / n
+                        rect = (QRectF(target.left+30, target.top+j*cell+27, target.width-60, cell-54)
+                                if i else QRectF(target.left+j*cell+11, target.top+18, cell-22, target.height-36))
+                        p.fillRect(rect, QColor("#f4d188" if j%3 == 0 else "#91e6e9"))
+                p.restore()
+
+
 class BadgePreview(QWidget):
-    """Show the actual badge against a sample backdrop, with scaled position offsets."""
+    """Render the live badge at either anchor on a sample card."""
     def __init__(self):
         super().__init__()
         self.options = dict(OPTIONS)
         self.setMinimumHeight(132)
         self.setAccessibleName("候选框效果示例")
-        self.row = dict(hero_name="吉格斯", tier="S", rank=1, preferred=False,
-                        match="", reason="持有胜率 51.31% · 189,068人次")
+        self.row = dict(hero_name="吉格斯", tier="S", rank=1, preferred=True,
+                        match="最适配", reason="持有胜率 51.31% · 189,068人次")
 
     def paintEvent(self, event):
         w, h = self.width(), self.height()
@@ -96,13 +196,22 @@ class BadgePreview(QWidget):
             p.setPen(QPen(QColor("#40616c"), 1))
             p.drawRect(0, 0, w-1, h-1)
             p.setPen(QColor("#a4c2d1"))
-            p.drawText(13, 22, "效果示例")
+            p.drawText(13, 22, "位置预览")
             opt = self.options
             scale = opt["size"] / 100
             width, height = 250*scale, badge_height(self.row, opt)*scale
             x = (w-width)/2
-            y = (h-height)/2
-            p.translate(x + (x-8)*opt["x"]/500, y + (y-6)*opt["y"]/400)
+            top = max(10, min(h-58, round(h*.5)))
+            p.setBrush(QColor("#112b3b"))
+            p.setPen(QPen(QColor("#977a4b"), 2))
+            p.drawPolygon(poly([(w/2-132, h), (w/2-132, top+14), (w/2-118, top),
+                                (w/2+118, top), (w/2+132, top+14), (w/2+132, h)]))
+            p.setPen(QColor("#f2d99e"))
+            p.drawText(QRectF(0, h-37, w, 30), Qt.AlignmentFlag.AlignCenter, "炼狱导管")
+            for i, grade in enumerate("SABC"):
+                draw_grade(p, grade, 44, h/2 - 55 + i*39, 17)
+            y = (top-7 if opt["card_anchor"] == "above" else h-41) - height
+            p.translate(x, max(5, y))
             # The game applies opacity to the completed window, not each stroke individually.
             dpr = self.devicePixelRatioF()
             layer = QPixmap(round(width * dpr), round(height * dpr))
@@ -119,7 +228,7 @@ class SettingsDialog(QDialog):
     def __init__(self, settings, parent=None):
         super().__init__(parent)
         self.setWindowTitle("设置")
-        self.resize(720, 576)
+        self.resize(720, 608)
         self.settings = settings
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
@@ -147,6 +256,20 @@ class SettingsDialog(QDialog):
         self.preview = BadgePreview()
         layout.addWidget(self.preview, 1)
         self.controls = {}
+
+        def choice(key, title):
+            combo = self.controls[key] = QComboBox()
+            combo.setAccessibleName(title)
+            for value, caption in CHOICES[key].items():
+                combo.addItem(caption, value)
+            combo.setCurrentIndex(combo.findData(opts[key]))
+            combo.setMinimumWidth(185)
+            return combo
+
+        anchor = QHBoxLayout()
+        anchor.addWidget(label("推荐框位置"), 1)
+        anchor.addWidget(choice("card_anchor", "推荐框位置"))
+        layout.addLayout(anchor)
         compact = self.controls["compact"] = QCheckBox("极简模式")
         compact.setChecked(opts["compact"])
         row = QHBoxLayout()
@@ -158,12 +281,11 @@ class SettingsDialog(QDialog):
         grid.setHorizontalSpacing(18)
         grid.setVerticalSpacing(5)
         self.sliders = {}
-        for i, (key, title) in enumerate((("size", "大小"), ("font", "字号"), ("opacity", "不透明度"),
-                                          ("x", "左右位置"), ("y", "上下位置"))):
+        for i, (key, title) in enumerate((("size", "大小"), ("font", "字号"), ("opacity", "不透明度"))):
             field = self.controls[key] = QSpinBox()
             field.setAccessibleName(title)
             field.setRange(*RANGES[key])
-            field.setSuffix(" 像素" if key in ("x", "y") else "%")
+            field.setSuffix("%")
             field.setValue(opts[key])
             field.setButtonSymbols(QSpinBox.ButtonSymbols.NoButtons)
             field.setFixedWidth(108)
@@ -179,9 +301,27 @@ class SettingsDialog(QDialog):
             grid.addWidget(field, i, 2)
         grid.setColumnStretch(1, 1)
         layout.addLayout(grid)
-        layout.addWidget(label("位置按比例示意。负数向左或向上移动，正数向右或向下移动。", "note"))
+        self.controls["card_anchor"].currentIndexChanged.connect(self.refresh_preview)
         compact.toggled.connect(self.refresh_preview)
         self.refresh_preview()
+
+        overlays = QWidget()
+        self.tabs.addTab(overlays, "商店与计分板")
+        panels = QVBoxLayout(overlays)
+        panels.setContentsMargins(0, 14, 0, 4)
+        panels.setSpacing(10)
+        self.layout_preview = LayoutPreview()
+        panels.addWidget(self.layout_preview, 1)
+        for key, caption in (("shop_align", "装备推荐位置"), ("shop_size", "装备栏大小"),
+                             ("tab_side", "本局速览位置")):
+            row = QHBoxLayout()
+            row.addWidget(label(caption), 1)
+            combo = choice(key, caption)
+            combo.currentIndexChanged.connect(self.refresh_layout)
+            row.addWidget(combo)
+            panels.addLayout(row)
+        panels.addWidget(label("装备栏会根据商店留白缩小。位置不足时只显示装备图标，仍放不下时暂时隐藏。", "note", True))
+        self.refresh_layout()
 
         general = QWidget()
         self.tabs.addTab(general, "常规")
@@ -194,7 +334,7 @@ class SettingsDialog(QDialog):
         grid.setContentsMargins(16, 12, 16, 14)
         grid.setVerticalSpacing(12)
         grid.setColumnStretch(0, 1)
-        for i, (title, key) in enumerate((("查看记分板右侧的本局速览，松开即收起", "按住 Tab"),
+        for i, (title, key) in enumerate((("查看记分板旁的本局速览，松开即收起", "按住 Tab"),
                                            ("打开游戏商店查看出装", "P"))):
             grid.addWidget(label(title), i, 0)
             grid.addWidget(label(key, "status"), i, 1, Qt.AlignmentFlag.AlignRight)
@@ -211,7 +351,8 @@ class SettingsDialog(QDialog):
         self.auto = QCheckBox("启动时自动更新英雄和强化资料（每天一次，对局中暂停）")
         self.auto.setChecked(bool(settings.get("auto_update")))
         form.addWidget(self.auto)
-        for k, title in (("history", "在本机保存最近 300 局战绩"), ("tray", "关闭主窗口时收至托盘")):
+        for k, title in (("auto_program_update", "启动时自动预下载助手新版，下次启动时安装"),
+                         ("tray", "关闭主窗口时收至托盘")):
             field = self.controls[k] = QCheckBox(title)
             field.setChecked(opts[k])
             form.addWidget(field)
@@ -280,10 +421,17 @@ class SettingsDialog(QDialog):
         for key in self.sliders:
             self.controls[key].setValue(OPTIONS[key])
         self.controls["compact"].setChecked(OPTIONS["compact"])
+        anchor = self.controls["card_anchor"]
+        anchor.setCurrentIndex(anchor.findData(OPTIONS["card_anchor"]))
+
+    def refresh_layout(self):
+        self.layout_preview.options = {k: self.controls[k].currentData() for k in CHOICES}
+        self.layout_preview.update()
 
     def refresh_preview(self):
         self.preview.options = {k: self.controls[k].value() for k in self.sliders}
         self.preview.options["compact"] = self.controls["compact"].isChecked()
+        self.preview.options["card_anchor"] = self.controls["card_anchor"].currentData()
         self.preview.update()
 
     def browse(self):
@@ -296,7 +444,8 @@ class SettingsDialog(QDialog):
         if path and not (Path(path) / "League of Legends.exe").is_file():
             QMessageBox.warning(self, "目录不正确", "请选择包含 League of Legends.exe 的 Game 文件夹。")
             return
-        opts = {k: w.value() if isinstance(w, QSpinBox) else w.isChecked() for k, w in self.controls.items()}
+        opts = {k: w.currentData() if isinstance(w, QComboBox) else
+                w.value() if isinstance(w, QSpinBox) else w.isChecked() for k, w in self.controls.items()}
         opts["speed"] = self.speed.currentIndex()
         opts["report_games"] = self.report_games.currentData()
         try:
@@ -359,15 +508,16 @@ class MainWindow(QMainWindow):
         nav.setSpacing(2)
         side.addLayout(nav)
         side.addStretch(1)
+        self.program_status = label("", "note", True)
+        self.program_status.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.program_status.hide()
+        side.addWidget(self.program_status)
         self.maintenance = button("  帮助与更新", None, "nav", "help", 23)
         self.maintenance.setToolTip("查看使用说明、解决常见问题或更新助手")
         settings_btn = button("  设置", self.show_settings,"nav","gear",23)
         for btn in (self.maintenance, settings_btn):
             btn.setFixedHeight(38)
             side.addWidget(btn)
-        self.hotkey_hint = label(self.shortcut_text(), "note", True)
-        self.hotkey_hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        side.addWidget(self.hotkey_hint)
         shell.addWidget(rail)
 
         main = QVBoxLayout()
@@ -650,8 +800,8 @@ class MainWindow(QMainWindow):
         label = (f"AramHex · 常规 {m['patch']} · 第 {m['seq']} 期 · 截至 {m['stat_date']}"
                  if m else "AramHex 专项统计未载入，请重新安装助手")
         parts = ['<h2 style="color:#efd196">强化数据怎么看？</h2>',
-                 '<p><b style="color:#ff7078">S</b>　<b style="color:#f6c35d">A</b>　'
-                 '<b style="color:#68df9c">B</b>　<b style="color:#c3cedd">C</b>　'
+                 '<p><b style="color:#ff465d">S</b>　<b style="color:#ffca54">A</b>　'
+                 '<b style="color:#36eea4">B</b>　<b style="color:#c4d8ef">C</b>　'
                  '评级和排名来自腾讯 101 当前英雄榜。标有“同稀有度”时，只和同品质强化比较。海克斯榜展示全英雄数据。</p>',
                  '<p>“英雄前三”来自该英雄综合榜。“最适配”表示这位英雄进入该强化的推荐英雄前五，两个条件都满足时标为“双榜优选”。</p>',
                  '<h3 style="color:#efd196">专项统计 · 先选英雄，再选项目</h3>',
@@ -680,13 +830,9 @@ class MainWindow(QMainWindow):
         parts.append('<p style="color:#9bb7c6">腾讯 101　' + "　".join(dates) + '</p>')
         self.data_info.setHtml("".join(parts))
 
-    def shortcut_text(self):
-        return "按住 Tab 速览 · P 商店"
-
     def show_settings(self):
         if SettingsDialog(self.settings, self).exec():
             self.options = read_options(self.settings)
-            self.hotkey_hint.setText(self.shortcut_text())
             self.settings_changed.emit()
 
     def setup_tray(self, controller):
@@ -789,12 +935,16 @@ class CardOverlay(PassiveOverlay):
         from .vision import window as win
         content_changed = self.row != row
         self.row = dict(row)
-        scale = max(.8, game_rect.height / 1080) * self.options["size"] / 100
+        # Leave a gap between columns even at the largest preset on a small screen.
+        scale = min(max(.8, game_rect.height / 1080) * self.options["size"] / 100,
+                    game_rect.height * .33 / 250, game_rect.width / 765)
         pw = int(250 * scale)
         ph = int(badge_height(row, self.options) * scale)
         cx = (box[0] + box[2]) / 2
-        x = max(game_rect.left, min(game_rect.right - pw, int(cx - pw / 2) + self.options["x"]))
-        y = max(game_rect.top + 8, min(game_rect.bottom - ph, int(box[1] - ph - 8 * scale) + self.options["y"]))
+        x = max(game_rect.left, min(game_rect.right - pw, int(cx - pw / 2)))
+        # OCR gives us the title, not the card's outer frame.
+        lift = .235 * game_rect.height if self.options["card_anchor"] == "above" else 0
+        y = max(game_rect.top + 8, min(game_rect.bottom - ph, int(box[1] - ph - 8 * scale - lift)))
         self._place(win.Rect(x, y, pw, ph), content_changed)
 
     def paintEvent(self, event):
@@ -849,13 +999,16 @@ def draw_badge(p, row, options):
     grade = QColor(highlight if preferred else "#e6d9b5") if skill else tier_color(tier)
     reroll = bool(row.get("reroll")) and not preferred
     x, y, r = (30, 27, 22) if compact else (40, 29, 23) if preferred or reroll else (40, 41, 30)
-    fill = QColor(grade)
-    fill.setAlpha(38)
-    p.setPen(QPen(grade, 1.3))
-    p.setBrush(fill)
-    p.drawPolygon(poly([(x-r, y), (x-r*.54, y-r*.9), (x+r*.54, y-r*.9),
-                        (x+r, y), (x+r*.54, y+r*.9), (x-r*.54, y+r*.9)]))
-    draw(tier, x-r, y-r-1, r*2, 2*r, 24 if compact else 29, grade, bold=True, center=True, fit=True)
+    if skill:
+        fill = QColor(grade)
+        fill.setAlpha(38)
+        p.setPen(QPen(grade, 1.3))
+        p.setBrush(fill)
+        p.drawPolygon(poly([(x-r, y), (x-r*.54, y-r*.9), (x+r*.54, y-r*.9),
+                            (x+r, y), (x+r*.54, y+r*.9), (x-r*.54, y+r*.9)]))
+        draw(tier, x-r, y-r-1, r*2, 2*r, 24 if compact else 29, grade, bold=True, center=True, fit=True)
+    else:
+        draw_grade(p, tier, x, y, r)
     if skill and "skill_rate" in row:
         # All four keys share the same badge style. Colour only flags a small
         # sample; never rank the keys or replace a missing rate with a pick rate.

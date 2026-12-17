@@ -171,17 +171,28 @@ if __name__ == "__main__":
         d.show()
         app.processEvents()
         before = d.preview.grab().toImage()
-        for key in ("size", "opacity", "font", "x", "y"):
+        for key in ("size", "opacity", "font"):
             d.sliders[key].setValue(d.sliders[key].minimum())
             assert d.controls[key].value() == d.sliders[key].minimum()
             assert d.preview.grab().toImage() != before
             d.reset_display()
             assert d.preview.grab().toImage() == before
+        d.controls["card_anchor"].setCurrentIndex(1)
+        assert d.preview.grab().toImage() != before
+        d.reset_display()
+        assert d.preview.grab().toImage() == before
         d.controls["compact"].click()
         assert d.preview.grab().toImage() != before
         assert badge_height(d.preview.row, d.preview.options) == 54
         assert badge_height({"skill_key": "Q"}, d.preview.options) == 82
-        d.tabs.setCurrentIndex(2)
+        assert "x" not in d.controls and "y" not in d.controls
+        d.tabs.setCurrentIndex(1)
+        app.processEvents()
+        for key in ("shop_align", "shop_size", "tab_side"):
+            previous = d.layout_preview.grab().toImage()
+            d.controls[key].setCurrentIndex(0 if key == "shop_size" else 1)
+            assert d.layout_preview.grab().toImage() != previous
+        d.tabs.setCurrentIndex(3)
         app.processEvents()
         labels = [w for w in d.tabs.currentWidget().findChildren(QLabel) if w.isVisible()]
         assert all(w.height() >= w.heightForWidth(w.width()) for w in labels if w.wordWrap())
@@ -202,7 +213,7 @@ if __name__ == "__main__":
                 return
             d.controls["font"].setValue(115)
             assert not hasattr(d, "hotkey")
-            d.tabs.setCurrentIndex(1)
+            d.tabs.setCurrentIndex(2)
             general.extend(w.text() for w in d.tabs.currentWidget().findChildren(QLabel))
             d.save.click()
 
@@ -212,7 +223,8 @@ if __name__ == "__main__":
         assert all(t in info for t in ("按住 Tab", "松开即收起", "P"))
         assert not any(t in info for t in ("F6", "F7", "F8", "Ctrl", "标题小图"))
         assert "hotkey" not in settings.values
-        info = view.hotkey_hint.text() + view.hotkey_hint.toolTip() + c.companion.current.toPlainText()
+        assert not hasattr(view, "hotkey_hint")
+        info = c.companion.current.toPlainText()
         assert not any(t in info for t in ("F6", "F7", "F8", "Ctrl", "队聊", "简报"))
         assert read_options(settings)["font"] == c.cards[0].options["font"] == 115
         help_page = MaintenanceDialog(view, store, home, settings, lambda: False, lambda: None)

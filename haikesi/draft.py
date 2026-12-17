@@ -19,7 +19,7 @@ from .runtime import percent
 from .strategy import STYLES, tags
 
 
-_COLORS = {"S": "#ff7078", "A": "#f6c35d", "B": "#68df9c", "C": "#c3cedd", "—": "#9ba9bb"}
+_COLORS = {"S": "#ff465d", "A": "#ffca54", "B": "#36eea4", "C": "#c4d8ef", "—": "#9ba9bb"}
 _TIER_HELP = "助手按腾讯英雄榜排名分档，S 前 10%，A 至 30%，B 至 60%，其余为 C。"
 
 

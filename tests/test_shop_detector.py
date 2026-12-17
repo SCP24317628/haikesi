@@ -59,7 +59,21 @@ def test_offline_ocr_shop_open_repeat_and_close(local_ocr, size, labels, scale, 
     detector = ShopDetector()
     spy = Mock(wraps=local_ocr)
     assert detector.scan(frame, spy)
+    from haikesi.shop_overlay import shop_rect
+    from haikesi.vision.window import Rect
+    w, h = size
+    game = Rect(-w-50, -60, w, h)
+    bounds = detector.bounds(game)
+    x = game.left + round(w/2-.51*h*scale+offset[0]*w)
+    y = game.top + round(h/2-.36*h*scale+offset[1]*h)
+    assert bounds.top <= y and bounds.left <= x and bounds.right >= x + int(1.02*h*scale)
+    for align in ("left", "center", "right"):
+        for preset in ("small", "medium", "large"):
+            target = shop_rect(game, options={"shop_size": preset, "shop_align": align}, bounds=bounds)
+            assert target and target.bottom <= bounds.top
+            assert game.left <= target.left < target.right <= game.right
     assert detector.scan(frame, spy)
+    assert bounds == detector.bounds(game)
     assert not detector.scan(np.full_like(frame, 32), spy)
     assert detector.scan(frame, spy)
     spy.recognize.assert_called_once()
