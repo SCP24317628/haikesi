@@ -104,6 +104,27 @@ def test_verified_draft_roster_takes_priority_over_profile(match):
     assert PROFILE not in match.reads
 
 
+def test_profile_binds_small_custom_team_when_local_player_is_missing(match):
+    f = match
+    f.data["queue"]["id"] = 3270
+    f.data["isCustomGame"] = True
+    f.session["isCustomGame"] = True
+    f.data["teamOne"] = f.data["teamOne"][:3]
+    f.data["teamTwo"] = f.data["teamTwo"][:3]
+    players = [*f.data["teamOne"], *f.data["teamTwo"]]
+    f.data["playerChampionSelections"] = [
+        dict(puuid=row["puuid"], championId=20 + index)
+        for index, row in enumerate(players)
+    ]
+    state = f.client.poll()
+    assert state.connected and state.custom_game and state.queue_id == 3270
+    assert state.hero_id == "25"
+    assert state.team_ids == ["23", "24", "25"]
+    assert [seat.hero for seat in state.match_seats] == state.team_ids
+    assert f.reads.count(PROFILE) == 1
+    assert "synthetic-" not in repr(state)
+
+
 @pytest.mark.parametrize("case", ["custom", "wrong-queue", "unknown-queue", "conflict", "no-id",
                                   "session-custom", "data-custom", "empty", "hidden-local",
                                   "obfuscated-local", "anonymous-local", "explicit-conflict"])

@@ -1058,10 +1058,25 @@ class GameClient:
 
     def _profile_roster(self, session, data, state):
         """Resolve a missing localPlayer on mid-game startup without caching a second identity."""
-        if (state.phase != "InProgress" or state.queue_id not in (2400, 2410)
-                or state.custom_game or _match_id(data) != state.game_id
-                or any(obj.get("isCustomGame") or str(obj.get("gameType", "")).upper() in ("CUSTOM", "CUSTOM_GAME")
+        if (state.phase != "InProgress" or _match_id(data) != state.game_id
+                or any(str(obj.get("gameType", "")).upper() in ("CUSTOM", "CUSTOM_GAME")
                        for obj in (session, data))):
+            return ()
+        if state.custom_game:
+            # Small custom Mayhem rooms can omit gameData.localPlayer even
+            # though both team rosters and playerChampionSelections are
+            # complete. The current-summoner identity below is the only
+            # permitted bridge. Never infer a player from team position.
+            teams = (data.get("teamOne"), data.get("teamTwo"))
+            if (state.queue_id != 3270 or
+                    any(not isinstance(team, list) or not team
+                        or len(team) >= 5
+                        or not report_size_ok(state, len(team))
+                        or not all(isinstance(row, dict) and _match_visible(row) for row in team)
+                        for team in teams)):
+                return ()
+        elif (state.queue_id not in (2400, 2410)
+              or any(obj.get("isCustomGame") for obj in (session, data))):
             return ()
         # Do not reinterpret an existing identity, a hidden player or a failed
         # same-game consistency check as permission to look up someone else.
@@ -1076,9 +1091,11 @@ class GameClient:
         if (not isinstance(local, dict) or not _match_visible(local)
                 or any(local.get(k) for k in ("puuid", "summonerId", "obfuscatedPuuid", "obfuscatedSummonerId"))):
             return ()
-        if not any(isinstance(team, list) and len(team) == 5
+        teams = (data.get("teamOne"), data.get("teamTwo"))
+        if not all(isinstance(team, list) and team
+                   and report_size_ok(state, len(team))
                    and all(isinstance(p, dict) and _match_visible(p) for p in team)
-                   for team in (data.get("teamOne"), data.get("teamTwo"))):
+                   for team in teams):
             return ()
         scope = (state.game_root, state.game_id, state.queue_id)
         now = time.monotonic()
