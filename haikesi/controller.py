@@ -482,16 +482,22 @@ class Controller(QObject):
         self.rounds = RoundTracker(store) if pure_mode else None
         win.add_companion(int(self.detail.winId()))
         # Different IDs keep a delayed champion-select WM_HOTKEY out of the game.
-        self.report_key = HotkeyFilter(self.report_hotkey, 0x484E, poll_fallback=True)
-        self.match_key = HotkeyFilter(self.send_match_report, 0x4850, poll_fallback=True)
+        opts = self.view.options
+        self.report_key = HotkeyFilter(self.report_hotkey, 0x484E, poll_fallback=True,
+                                       shortcut=opts.get("report_hotkey", draft_chat.KEY))
+        self.match_key = HotkeyFilter(self.send_match_report, 0x4850, poll_fallback=True,
+                                      shortcut=opts.get("report_hotkey", draft_chat.KEY))
         self.opponent_key = HotkeyFilter(lambda: self.send_match_report(opponent=True), 0x4853,
-                                         poll_fallback=True, binding=draft_chat.OPPONENT_KEY)
+                                         poll_fallback=True, binding=draft_chat.OPPONENT_KEY,
+                                         shortcut=opts.get("opponent_hotkey", draft_chat.OPPONENT_KEY))
         self.opponent_registered = False
         self.opponent_cooldown = 0.
         self.draft_coach_key = HotkeyFilter(self.draft_coach_hotkey, 0x4851, poll_fallback=True,
-                                            binding=draft_chat.COACH_KEY)
+                                            binding=draft_chat.COACH_KEY,
+                                            shortcut=opts.get("coach_hotkey", draft_chat.COACH_KEY))
         self.match_coach_key = HotkeyFilter(lambda: self.send_match_report(coach=True), 0x4852,
-                                            poll_fallback=True, binding=draft_chat.COACH_KEY)
+                                            poll_fallback=True, binding=draft_chat.COACH_KEY,
+                                            shortcut=opts.get("coach_hotkey", draft_chat.COACH_KEY))
         self.draft_coach_registered = self.match_coach_registered = False
         self.draft_coach_cooldown = self.match_coach_cooldown = 0.
         self.draft_registered = False
@@ -562,6 +568,11 @@ class Controller(QObject):
             card.setWindowOpacity(opts["opacity"] / 100)
             card._presented_rect = None
             card.update()
+        self.report_key.configure(opts.get("report_hotkey", draft_chat.KEY))
+        self.match_key.configure(opts.get("report_hotkey", draft_chat.KEY))
+        self.opponent_key.configure(opts.get("opponent_hotkey", draft_chat.OPPONENT_KEY))
+        self.draft_coach_key.configure(opts.get("coach_hotkey", draft_chat.COACH_KEY))
+        self.match_coach_key.configure(opts.get("coach_hotkey", draft_chat.COACH_KEY))
         self.companion.render()
         enabled = opts["report_enabled"] and not self.offline
         if not enabled:
@@ -628,17 +639,16 @@ class Controller(QObject):
             self.companion.draft.set_report_shortcut(registered)
             if registered or self.draft_coach_registered:
                 self.guide_timer.start()
-            self.view.shortcut_conflicts = [key for key, ok in (
-                (draft_chat.KEY, registered), (draft_chat.COACH_KEY, self.draft_coach_registered)) if not ok]
+            self.view.shortcut_conflicts = [key.shortcut for key, ok in (
+                (self.report_key, registered), (self.draft_coach_key, self.draft_coach_registered)) if not ok]
         elif scope == "game":
             if in_match:
                 self.match_registered = self.match_key.register(draft_chat.KEY)
                 self.opponent_registered = self.opponent_key.register(draft_chat.OPPONENT_KEY)
                 self.match_coach_registered = self.match_coach_key.register(draft_chat.COACH_KEY)
-                self.view.shortcut_conflicts = [key for key, ok in (
-                    (draft_chat.KEY, self.match_registered), (draft_chat.OPPONENT_KEY, self.opponent_registered),
-                    (draft_chat.COACH_KEY, self.match_coach_registered))
-                    if not ok]
+                self.view.shortcut_conflicts = [key.shortcut for key, ok in (
+                    (self.match_key, self.match_registered), (self.opponent_key, self.opponent_registered),
+                    (self.match_coach_key, self.match_coach_registered)) if not ok]
                 if not self.match_registered:
                     self.report_status.record("hotkey_conflict")
             # The scoreboard works independently of the F6 setting or a conflict.

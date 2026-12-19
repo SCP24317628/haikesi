@@ -41,9 +41,68 @@ CHOICES = {
 OPTIONS = {"size": 100, "opacity": 100, "font": 100, "card_anchor": "title",
            "shop_align": "center", "shop_size": "medium", "tab_side": "right",
            "compact": False, "tray": False, "speed": 1,
-           "auto_program_update": True, "report_enabled": True, "report_games": 50}
+           "auto_program_update": True, "report_enabled": True, "report_games": 50,
+           "report_hotkey": REPORT_KEY, "opponent_hotkey": OPPONENT_KEY,
+           "coach_hotkey": COACH_KEY}
 RANGES = {"size": (70, 135), "opacity": (40, 100), "font": (85, 120),
           "speed": (0, 2)}
+
+_HOTKEY_MODIFIERS = (("Ctrl", 0x0002, Qt.KeyboardModifier.ControlModifier),
+                     ("Alt", 0x0001, Qt.KeyboardModifier.AltModifier),
+                     ("Shift", 0x0004, Qt.KeyboardModifier.ShiftModifier))
+_HOTKEY_NAMES = {"Tab": 0x09, "Enter": 0x0D, "Esc": 0x1B, "Space": 0x20,
+                 "Home": 0x24, "End": 0x23, "Insert": 0x2D, "Delete": 0x2E,
+                 **{f"F{i}": 0x6F + i for i in range(1, 13)},
+                 **{chr(65 + i): 0x41 + i for i in range(26)},
+                 **{str(i): 0x30 + i for i in range(10)}}
+_HOTKEY_RESERVED = frozenset(("Tab", "P"))
+
+
+def parse_hotkey(value):
+    """Return a normalized display string, Win32 modifier mask and VK code."""
+    if not isinstance(value, str):
+        return None
+    parts = [part.strip() for part in value.split("+") if part.strip()]
+    if len(parts) < 1 or len(parts) > 4:
+        return None
+    modifiers = 0
+    labels = []
+    lowered = {part.casefold(): part for part in parts}
+    for label, mask, _ in _HOTKEY_MODIFIERS:
+        if label.casefold() in lowered:
+            modifiers |= mask
+            labels.append(label)
+            parts.remove(lowered[label.casefold()])
+    if len(parts) != 1:
+        return None
+    key = parts[0].upper() if len(parts[0]) == 1 else parts[0].title()
+    if key.startswith("F") and key[1:].isdigit():
+        key = "F" + str(int(key[1:]))
+    if key not in _HOTKEY_NAMES or key in _HOTKEY_MODIFIERS:
+        return None
+    labels.append(key)
+    return "+".join(labels), modifiers, _HOTKEY_NAMES[key]
+
+
+def hotkey_from_qt_event(event):
+    """Convert one Qt key event to the same normalized chord used by Win32."""
+    key = event.key()
+    names = {Qt.Key.Key_Tab: "Tab", Qt.Key.Key_Return: "Enter", Qt.Key.Key_Enter: "Enter",
+             Qt.Key.Key_Escape: "Esc", Qt.Key.Key_Space: "Space", Qt.Key.Key_Home: "Home",
+             Qt.Key.Key_End: "End", Qt.Key.Key_Insert: "Insert", Qt.Key.Key_Delete: "Delete"}
+    for index in range(1, 13):
+        names[getattr(Qt.Key, f"Key_F{index}")] = f"F{index}"
+    for index in range(26):
+        names[getattr(Qt.Key, f"Key_{chr(65 + index)}")] = chr(65 + index)
+    for index in range(10):
+        names[getattr(Qt.Key, f"Key_{index}")] = str(index)
+    name = names.get(key)
+    if not name:
+        return None
+    labels = [label for label, _, qt_mask in _HOTKEY_MODIFIERS
+              if event.modifiers() & qt_mask]
+    labels.append(name)
+    return parse_hotkey("+".join(labels))
 
 
 def read_options(settings):
@@ -224,6 +283,44 @@ class BadgePreview(QWidget):
             p.drawPixmap(0, 0, layer)
 
 
+class HotkeyEdit(QLineEdit):
+    """Capture exactly one key chord, such as F6 or Ctrl+Shift+F6."""
+    changed = Signal(str)
+
+    def __init__(self, value, parent=None):
+        super().__init__(parent)
+        self.setReadOnly(True)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.setMinimumWidth(145)
+        self.setPlaceholderText("按下组合键")
+        self.set_hotkey(value)
+
+    def set_hotkey(self, value):
+        parsed = parse_hotkey(value)
+        self._hotkey = parsed[0] if parsed else ""
+        self.setText(self._hotkey)
+
+    def value(self):
+        return self._hotkey
+
+    def keyPressEvent(self, event):
+        if event.key() in (Qt.Key.Key_Backspace, Qt.Key.Key_Delete):
+            self._hotkey = ""
+            self.clear()
+            self.changed.emit("")
+            event.accept()
+            return
+        parsed = hotkey_from_qt_event(event)
+        if parsed:
+            self._hotkey = parsed[0]
+            self.setText(self._hotkey)
+            self.changed.emit(self._hotkey)
+            event.accept()
+            return
+        event.ignore()
+
+
 class SettingsDialog(QDialog):
     def __init__(self, settings, parent=None):
         super().__init__(parent)
@@ -249,6 +346,7 @@ class SettingsDialog(QDialog):
         body.addWidget(self.tabs, 1)
         opts = read_options(settings)
         self.controls = {}
+        self.hotkey_edits = {}
 
         general = QWidget()
         self.tabs.addTab(general, "常规")
@@ -388,7 +486,19 @@ class SettingsDialog(QDialog):
         conflicts = getattr(parent, "shortcut_conflicts", ())
         if conflicts:
             report_layout.addWidget(label("、".join(conflicts) + " 已被占用，当前不可用", "note"))
-        report_layout.addWidget(label(f"{REPORT_KEY}　战绩简报 · 己方队聊", "status"))
+        report_layout.addWidget(label("聊天快捷键可以自定义为单键或 Ctrl/Alt/Shift 组合键。Tab 保留给对局面板。", "muted", True))
+        for key, title, option in ((REPORT_KEY, "战绩简报 · 己方队聊", "report_hotkey"),
+                                   (OPPONENT_KEY, "对方排名 · 所有人频道 /all", "opponent_hotkey"),
+                                   (COACH_KEY, "阵容教练 · 己方队聊", "coach_hotkey")):
+            row = QHBoxLayout()
+            row.addWidget(label(title), 1)
+            field = self.hotkey_edits[option] = HotkeyEdit(opts[option])
+            field.setAccessibleName(title + "快捷键")
+            row.addWidget(field)
+            reset = button("恢复默认", lambda f=field, default=key: f.set_hotkey(default), "link")
+            row.addWidget(reset)
+            report_layout.addLayout(row)
+        report_layout.addWidget(label(f"默认绑定　{REPORT_KEY}、{OPPONENT_KEY}、{COACH_KEY}", "muted"))
         report_layout.addWidget(label("选人按楼层、局内按英雄名，每人一行，显示称号、海斗胜率和 KDA。局内称号只用文字。\n"
                                       "选人按过且确认发送失败，开局提示 3 秒后补发一次。", "muted", True))
         samples = QHBoxLayout()
@@ -404,9 +514,7 @@ class SettingsDialog(QDialog):
         samples.addStretch()
         report_layout.addLayout(samples)
         report_layout.addWidget(label("按海斗综合分排名，分数不全时先比胜率，再比 KDA。少于两人有战绩时不分档。", "muted", True))
-        report_layout.addWidget(label(f"{OPPONENT_KEY}　对方排名 · 所有人频道 /all", "status"))
         report_layout.addWidget(label("仅限局内手动发送。按实际人数逐行发送，含称号、英雄名、海斗胜率和 KDA。战绩不全时不发。", "muted", True))
-        report_layout.addWidget(label(f"{COACH_KEY}　阵容教练 · 己方队聊", "status"))
         report_layout.addWidget(label("每按一次发一条。选人时建议补位和备选英雄，局内提示技能配合、进场时机和应对方法。", "muted", True))
         report_layout.addWidget(label("局内请先关闭聊天框，保持游戏在前台", "status"))
         report_layout.addWidget(label("五行约 6 秒，教练约 1 秒。临时使用剪贴板，请勿打字或复制。"
@@ -454,6 +562,17 @@ class SettingsDialog(QDialog):
                 w.value() if isinstance(w, QSpinBox) else w.isChecked() for k, w in self.controls.items()}
         opts["speed"] = self.speed.currentIndex()
         opts["report_games"] = self.report_games.currentData()
+        hotkeys = {key: field.value() for key, field in self.hotkey_edits.items()}
+        if any(not parse_hotkey(value) for value in hotkeys.values()):
+            QMessageBox.warning(self, "快捷键无效", "请为三个功能分别录入一个单键或组合键。")
+            return
+        if len(set(hotkeys.values())) != len(hotkeys):
+            QMessageBox.warning(self, "快捷键重复", "三个功能不能使用相同的快捷键。")
+            return
+        if any(value in _HOTKEY_RESERVED for value in hotkeys.values()):
+            QMessageBox.warning(self, "快捷键冲突", "Tab 保留给对局面板，P 保留给游戏商店，请选择其他按键。")
+            return
+        opts.update(hotkeys)
         try:
             atomic_json(self.settings.path.with_name("display.json"), opts)
             self.settings.set("auto_update", self.auto.isChecked())
@@ -1114,8 +1233,9 @@ class ReportNotice(QLabel):
 
 
 class HotkeyFilter(QAbstractNativeEventFilter):
-    """Each action accepts one fixed, unmodified key. Tab stays with the game."""
-    def __init__(self, callback, ident=0x484B, modifiers=0, *, poll_fallback=False, binding=REPORT_KEY):
+    """Register one configurable key chord. Tab stays with the game."""
+    def __init__(self, callback, ident=0x484B, modifiers=0, *, poll_fallback=False,
+                 binding=REPORT_KEY, shortcut=None):
         super().__init__()
         self.callback = callback
         self.registered = False
@@ -1125,19 +1245,36 @@ class HotkeyFilter(QAbstractNativeEventFilter):
         self._armed_at = None
         self._tab_held = False
         self.binding = binding
-        self.vk = {REPORT_KEY: 0x75, OPPONENT_KEY: 0x76, COACH_KEY: 0x77}[binding]
+        self.shortcut = shortcut or binding
+        parsed = parse_hotkey(self.shortcut) or parse_hotkey(binding)
+        self.shortcut, self.modifiers, self.vk = parsed
+        if shortcut is None and modifiers:
+            self.modifiers = modifiers
         self.held = False
+        # A main-key press that started with the wrong modifier state must not
+        # become a valid press when the modifier is released while the key is
+        # still held.  Keep this latch until the main key is released.
+        self._invalid_press = False
         self.last_press = float("-inf")
+
+    def configure(self, shortcut):
+        parsed = parse_hotkey(shortcut)
+        if not parsed:
+            return False
+        self.unregister()
+        self.shortcut, self.modifiers, self.vk = parsed
+        return True
 
     def register(self, key):
         self.unregister()
-        if sys.platform != "win32" or key != self.binding or self.modifiers:
+        if sys.platform != "win32" or key != self.binding:
             return False
-        self.registered = bool(ctypes.windll.user32.RegisterHotKey(None, self.ident, 0x4000, self.vk))
+        self.registered = bool(ctypes.windll.user32.RegisterHotKey(None, self.ident,
+                                                                    0x4000 | self.modifiers, self.vk))
         if self.registered and self.poll_fallback:
             self._armed_at = self._tick()
             self._tab_held = self._down(0x09)
-            self.held = self._down(self.vk)
+            self.held = self._down(self.vk) and self._modifiers_down()
         return self.registered
 
     def unregister(self):
@@ -1145,6 +1282,7 @@ class HotkeyFilter(QAbstractNativeEventFilter):
             ctypes.windll.user32.UnregisterHotKey(None, self.ident)
         self.registered = False
         self.held = False
+        self._invalid_press = False
         self._armed_at = None
         self._tab_held = False
 
@@ -1164,7 +1302,7 @@ class HotkeyFilter(QAbstractNativeEventFilter):
         was_down, self._tab_held = self._tab_held, tab
         if tab or was_down:
             self._armed_at = self._tick()
-            self.held = self._down(self.vk)
+            self.held = self._down(self.vk) and self._modifiers_down()
             return True
         return False
 
@@ -1172,13 +1310,35 @@ class HotkeyFilter(QAbstractNativeEventFilter):
         """Recover a missing WM_HOTKEY only for registered, opted-in bindings."""
         if not self.registered or not self.poll_fallback or self._tab_blocks_report():
             return
-        down = self._down(self.vk)
+        main_down = self._down(self.vk)
+        valid = main_down and self._modifiers_down()
+        if main_down and not valid and self._unexpected_modifier_down():
+            self._invalid_press = True
+        elif not main_down:
+            self._invalid_press = False
+        down = valid and not self._invalid_press
         if self.held and not down:
             # A late message for this press must not send another team report.
             self._armed_at = self._tick()
         pressed, self.held = down and not self.held, down
-        if pressed and not any(self._down(k) for k in (0x10, 0x11, 0x12, 0x5B, 0x5C)):
+        if pressed and not self._invalid_press:
             self._fire()
+
+    def _modifiers_down(self):
+        required = {0x10: bool(self.modifiers & 0x0004),
+                    0x11: bool(self.modifiers & 0x0002),
+                    0x12: bool(self.modifiers & 0x0001)}
+        if any(self._down(vk) != needed for vk, needed in required.items()):
+            return False
+        return not any(self._down(vk) for vk in (0x5B, 0x5C))
+
+    def _unexpected_modifier_down(self):
+        """Whether a chord has an extra modifier that cannot become valid."""
+        required = {0x10: bool(self.modifiers & 0x0004),
+                    0x11: bool(self.modifiers & 0x0002),
+                    0x12: bool(self.modifiers & 0x0001),
+                    0x5B: False, 0x5C: False}
+        return any(self._down(vk) and not needed for vk, needed in required.items())
 
     def _fire(self):
         if self.poll_fallback:

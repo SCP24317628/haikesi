@@ -126,7 +126,18 @@ def _source_config():
             or parsed.password or parsed.query or parsed.fragment
             or not parsed.path.endswith("/" + SETUP)):
         return {}
-    return {"template": template}
+    manifest = data.get("manifest_url", "")
+    if manifest:
+        try:
+            parsed_manifest = urllib.parse.urlsplit(manifest)
+        except ValueError:
+            return {}
+        if (parsed_manifest.scheme != "https" or not parsed_manifest.hostname
+                or parsed_manifest.username or parsed_manifest.password
+                or parsed_manifest.query or parsed_manifest.fragment
+                or parsed_manifest.path.rstrip("/").split("/")[-1] != "latest.json"):
+            return {}
+    return {"template": template, "manifest": manifest}
 
 
 def mirror_url(number):
@@ -140,6 +151,15 @@ def mirror_url(number):
     if not template:
         return ""
     return template.replace("{version}", number)
+
+
+def mirror_manifest_url():
+    """Return the fixed, packaged COS manifest URL when configured."""
+    config = _source_config()
+    value = config.get("manifest")
+    if not value:
+        return ""
+    return value
 
 
 @dataclass(frozen=True)
@@ -190,6 +210,27 @@ def parse_release(data):
     return release
 
 
+def parse_mirror_manifest(data):
+    """Validate the small manifest served from the packaged COS mirror."""
+    if not isinstance(data, dict) or data.get("schema") != 1:
+        raise UpdateError("镜像版本信息格式异常。")
+    number = data.get("version")
+    filename = data.get("filename")
+    size = data.get("size")
+    digest = data.get("sha256")
+    if filename != SETUP or not isinstance(number, str):
+        raise UpdateError("镜像版本信息不完整。")
+    version(number)
+    if type(size) is not int or not 0 < size <= MAX_SIZE:
+        raise UpdateError("镜像安装程序大小异常。")
+    if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+        raise UpdateError("镜像未提供有效的 SHA-256。")
+    expected = mirror_url(number)
+    if not expected or data.get("download") != expected:
+        raise UpdateError("镜像安装程序来源不匹配。")
+    return Release(number, size, digest, str(data.get("notes") or "")[:5000])
+
+
 def _trusted_asset_url(url):
     github_asset = re.fullmatch(
         re.escape(HOME) + r"/download/v[0-9]+(?:\.[0-9]+){2}/" + re.escape(SETUP), url)
@@ -199,9 +240,13 @@ def _trusted_asset_url(url):
     return bool(match and url == mirror_url(match.group(1)))
 
 
+def _trusted_metadata_url(url):
+    return url == API or (bool(mirror_manifest_url()) and url == mirror_manifest_url())
+
+
 def _stream(url, *, metadata=False):
     """Do not forward credentials or follow arbitrary redirects."""
-    allowed = url == API if metadata else _trusted_asset_url(url)
+    allowed = _trusted_metadata_url(url) if metadata else _trusted_asset_url(url)
     if not allowed:
         raise UpdateError("更新地址不受信任。")
     with requests.Session() as session:
@@ -226,18 +271,32 @@ def _stream(url, *, metadata=False):
 
 
 def check_latest(cancel=None):
-    raw = bytearray()
-    deadline = time.monotonic() + 20
-    try:
-        _abort(cancel)
-        for chunk in _stream(API, metadata=True):
+    def read_json(url):
+        raw = bytearray()
+        deadline = time.monotonic() + 20
+        for chunk in _stream(url, metadata=True):
             _abort(cancel)
             raw.extend(chunk)
             if len(raw) > 2_000_000 or time.monotonic() > deadline:
                 raise UpdateError("发布信息过大或读取超时。")
-        return parse_release(json.loads(raw))
-    except (ValueError, OSError, RecursionError) as exc:
-        raise UpdateError("无法获取 GitHub 版本信息，请检查网络后重试。") from exc
+        return json.loads(raw)
+
+    # The COS manifest is small and domestic. It avoids GitHub API rate limits
+    # during the normal startup check. The GitHub endpoint remains a fallback
+    # for an unavailable or stale mirror configuration.
+    mirror = mirror_manifest_url()
+    if mirror:
+        try:
+            release = parse_mirror_manifest(read_json(mirror))
+            if release.newer:
+                return release
+            return release
+        except (ValueError, OSError, RecursionError, UpdateError, requests.RequestException):
+            pass
+    try:
+        return parse_release(read_json(API))
+    except (ValueError, OSError, RecursionError, UpdateError, requests.RequestException) as exc:
+        raise UpdateError("无法获取版本信息，请检查网络后重试。") from exc
 
 
 def integrity():

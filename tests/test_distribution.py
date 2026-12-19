@@ -25,6 +25,48 @@ def test_packaged_mirror_is_enabled_for_the_current_release():
         "haikesi/v4.3.9/Haikesi-Setup.exe"
     )
     assert up.Release("4.3.9", 1, "a" * 64).download_url == up.mirror_url("4.3.9")
+    assert up.mirror_manifest_url().endswith("/haikesi/latest.json")
+
+
+def test_cos_manifest_is_used_for_startup_version_check(monkeypatch):
+    content = b"cos installer"
+    manifest = {
+        "schema": 1, "version": "99.2.1", "filename": up.SETUP,
+        "size": len(content), "sha256": hashlib.sha256(content).hexdigest(),
+        "download": up.mirror_url("99.2.1"),
+    }
+    calls = []
+
+    def stream(url, *, metadata=False):
+        calls.append((url, metadata))
+        assert metadata
+        yield json.dumps(manifest).encode()
+
+    monkeypatch.setattr(up, "_stream", stream)
+    release = up.check_latest()
+    assert release.number == "99.2.1"
+    assert calls == [(up.mirror_manifest_url(), True)]
+
+
+def test_cos_manifest_failure_falls_back_to_github(monkeypatch):
+    calls = []
+    github = {"tag_name": "v99.2.1", "draft": False, "prerelease": False,
+              "html_url": f"{up.HOME}/tag/v99.2.1", "assets": [{
+                  "name": up.SETUP, "state": "uploaded", "size": 3,
+                  "digest": "sha256:" + "a" * 64,
+                  "browser_download_url": f"{up.HOME}/download/v99.2.1/{up.SETUP}",
+              }]}
+
+    def stream(url, *, metadata=False):
+        calls.append(url)
+        if url == up.mirror_manifest_url():
+            raise up.UpdateError("mirror unavailable")
+        yield json.dumps(github).encode()
+
+    monkeypatch.setattr(up, "_stream", stream)
+    release = up.check_latest()
+    assert release.number == "99.2.1"
+    assert calls == [up.mirror_manifest_url(), up.API]
 
 
 def test_enabled_mirror_is_used_only_for_exact_versioned_asset(tmp_path, monkeypatch):

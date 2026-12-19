@@ -640,8 +640,14 @@ def main(argv=None) -> int:
         from . import updater
         from .program_update import ProgramUpdate
         program = None
-        if not args.offline and updater.installed_dir():
+        # All frozen application launches perform the startup check. Earlier
+        # versions gated creation on installed_dir(), so a marker/permission
+        # hiccup silently removed both the check and its user-facing prompt.
+        # The checker can still stage a verified package for Help & Updates
+        # when the install directory cannot be safely recognised.
+        if not args.offline and getattr(sys, "frozen", False):
             program = controller.program_update = ProgramUpdate(controller)
+            program.installable = updater.installed_dir() is not None
             view.program_update_requested.connect(program.install_pending)
             app.aboutToQuit.connect(program.stop)
             program.start()

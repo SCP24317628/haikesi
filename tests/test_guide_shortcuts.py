@@ -33,7 +33,7 @@ def deliver(binding, vk=None, modifiers=None):
 
 @pytest.mark.parametrize("key,mod", [
     ("Tab", 0), ("F7", 0), ("F8", 0), ("F9", 0), ("F10", 0), ("F11", 0), ("F12", 0),
-    ("G", 2), ("H", 2), ("J", 2), ("T", 2), ("F6", 2), ("P", 0), ("Esc", 0),
+    ("G", 2), ("H", 2), ("J", 2), ("T", 2), ("P", 0), ("Esc", 0),
 ])
 def test_only_plain_f6_can_be_registered(keys, key, mod):
     action = Mock()
@@ -45,6 +45,13 @@ def test_only_plain_f6_can_be_registered(keys, key, mod):
     keys.user.RegisterHotKey.assert_not_called()
     keys.user.GetAsyncKeyState.assert_not_called()
     action.assert_not_called()
+
+
+def test_custom_ctrl_f6_can_be_registered(keys):
+    action = Mock()
+    binding = app.HotkeyFilter(action, poll_fallback=True, shortcut="Ctrl+F6")
+    assert binding.register("F6")
+    keys.user.RegisterHotKey.assert_called_once_with(None, binding.ident, 0x4002, 0x75)
 
 
 def test_held_f6_does_not_cross_focus_or_trigger_on_conflict(keys):

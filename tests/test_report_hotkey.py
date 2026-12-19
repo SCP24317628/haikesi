@@ -170,3 +170,22 @@ def test_scoreboard_releases_f6_only_for_a_new_press(keys):
     binding.poll_guide()
     assert deliver(binding, keys.ms)
     keys.action.assert_called_once()
+
+
+def test_ctrl_f6_requires_the_modifier_for_poll_fallback(keys):
+    binding = app.HotkeyFilter(keys.action, MATCH, poll_fallback=True, shortcut="Ctrl+F6")
+    assert binding.register("F6")
+    keys.ms += 25
+    keys.down.add(F6)
+    binding.poll_guide()
+    assert not keys.action.called
+    keys.down.add(0x11)
+    keys.ms += 25
+    binding.poll_guide()
+    keys.action.assert_called_once_with()
+
+
+@pytest.mark.parametrize("value,expected", [("f6", "F6"), ("ctrl+shift+f8", "Ctrl+Shift+F8")])
+def test_hotkey_parser_normalizes_chords(value, expected):
+    parsed = app.parse_hotkey(value)
+    assert parsed and parsed[0] == expected

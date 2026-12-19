@@ -37,6 +37,9 @@ class ProgramUpdate:
         self.timer.timeout.connect(self.poll)
         self.ready = self.handoff = None
         self.pending = None
+        # The normal installer build sets this from installed_dir(). Keeping a
+        # true default preserves the isolated worker tests and source callers.
+        self.installable = True
         self.active = self.staged = self.slow = False
         self.started = None
         self.progress = ""
@@ -119,7 +122,7 @@ class ProgramUpdate:
 
     def install_pending(self):
         """Hand the retained update to the normal exit-and-install path."""
-        if not self.pending or updater._game_running():
+        if not self.installable or not self.pending or updater._game_running():
             return False
         path, release = self.pending
         self.handoff = (path, release, self.view.isMinimized() or not self.view.isVisible())
@@ -185,6 +188,12 @@ class ProgramUpdate:
         # will be offered again on the next launch.
         if updater._game_running():
             self.stage(self.ready[1].number, deferred=True, pending=self.ready)
+            return
+        if not self.installable:
+            # Portable or otherwise unrecognised launches still get a visible
+            # update notice. They must use the Help & Updates dialog for the
+            # verified installer instead of handing an invalid path to Inno.
+            self.stage(self.ready[1].number, pending=self.ready)
             return
         # Other assistant dialogs should finish before opening the update
         # choice. Keep the verified download pending instead of discarding it.
