@@ -53,6 +53,9 @@ h2 { color: var(--gold); line-height: 1.25; margin: 0 0 10px; }
 .page-heading h1 { font-size: clamp(38px, 5vw, 62px); }
 .download-layout { display: grid; grid-template-columns: repeat(2, 1fr); gap: 18px; }
 .download-card { min-height: 290px; }
+.simple-download { min-height: 0; }
+.simple-download h2 { margin: 6px 0 24px; }
+.download-note { margin-top: 18px; }
 .featured-card { border-color: rgba(242, 198, 111, .52); background: linear-gradient(145deg, rgba(40, 76, 84, .84), rgba(10, 34, 47, .75)); }
 .download-card-top, .release-meta { display: flex; align-items: center; gap: 12px; margin-bottom: 23px; }
 .download-badge, .release-label { display: inline-flex; padding: 3px 10px; border-radius: 99px; background: var(--cyan-soft); color: var(--cyan); font-size: 12px; font-weight: 700; }
