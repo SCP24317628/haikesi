@@ -22,8 +22,7 @@ def checker(tmp_path, monkeypatch):
     monkeypatch.setattr(auto, "QTimer", Mock())
     monkeypatch.setattr(auto, "QApplication", SimpleNamespace(
         activeModalWidget=lambda: None, activePopupWidget=lambda: None))
-    monkeypatch.setattr(auto.QMessageBox, "question",
-                        Mock(return_value=auto.QMessageBox.StandardButton.No))
+    monkeypatch.setattr(auto.ProgramUpdate, "_confirm_install", Mock(return_value=False))
     monkeypatch.setattr(up, "_game_running", lambda: False)
     monkeypatch.setattr(up, "check_latest", Mock(return_value=NEW))
     monkeypatch.setattr(up, "cached_setup", Mock(return_value=None))
@@ -71,7 +70,7 @@ def test_two_launches_check_twice_download_once_restart_once(checker):
     up.check_latest.assert_called_once()
     up.cached_setup.return_value = c.directory / up.SETUP
     second = auto.ProgramUpdate(c)
-    auto.QMessageBox.question.return_value = auto.QMessageBox.StandardButton.Yes
+    auto.ProgramUpdate._confirm_install.return_value = True
     second.start()
     poll_until(second, lambda: second.handoff)
     second.poll()
@@ -83,39 +82,43 @@ def test_two_launches_check_twice_download_once_restart_once(checker):
 
 def test_fresh_download_asks_before_exit_and_reject_keeps_no_path(checker):
     checker.start()
-    poll_until(checker, lambda: auto.QMessageBox.question.called)
+    poll_until(checker, lambda: auto.ProgramUpdate._confirm_install.called)
     assert not checker.handoff and not checker.active
     assert not checker.controller.view.quit_app.called
-    prompt = auto.QMessageBox.question.call_args.args
-    assert prompt[1] == "海克斯助手有新版本"
-    assert NEW.number in prompt[2] and "重启助手安装" in prompt[2]
+    auto.ProgramUpdate._confirm_install.assert_called_once_with(NEW)
     assert str(checker.controller.directory) not in checker.view.program_status.setText.call_args.args
     assert "稍后" in checker.view.program_status.setText.call_args.args[0]
 
 
 def test_fresh_download_confirmation_sets_handoff_and_quits(checker):
-    auto.QMessageBox.question.return_value = auto.QMessageBox.StandardButton.Yes
+    auto.ProgramUpdate._confirm_install.return_value = True
     checker.start()
     poll_until(checker, lambda: checker.handoff)
     assert checker.handoff == (checker.controller.directory / up.SETUP, NEW, True)
     checker.controller.view.quit_app.assert_called_once()
 
 
-@pytest.mark.parametrize("busy", ["late", "modal", "stale", "data", "running"])
+def test_startup_data_refresh_does_not_hide_update_choice(checker):
+    checker.controller.updating = True
+    checker.start()
+    poll_until(checker, lambda: auto.ProgramUpdate._confirm_install.called)
+    assert checker.staged and not checker.handoff
+    checker.controller.view.quit_app.assert_not_called()
+
+
+@pytest.mark.parametrize("busy", ["modal", "running"])
 def test_cached_only_during_safe_startup(checker, busy, monkeypatch):
     c = checker.controller
     up.cached_setup.return_value = c.directory / up.SETUP
     checker.start()
-    if busy == "late":
-        checker.started -= 11
-    elif busy == "modal":
+    if busy == "modal":
         monkeypatch.setattr(auto.QApplication, "activeModalWidget", lambda: True)
-    elif busy == "stale":
-        c.observed_at -= 10
+        poll_until(checker, lambda: checker.ready)
+        checker.poll()
+        assert checker.active and checker.ready and not checker.staged
+        return
     elif busy == "running":
         monkeypatch.setattr(up, "_game_running", lambda: True)
-    else:
-        c.updating = True
     poll_until(checker, lambda: checker.staged)
     assert not checker.handoff and not checker.active
     c.view.quit_app.assert_not_called()
@@ -135,7 +138,7 @@ def test_network_lag_does_not_block_start_or_force_exit(checker):
     checker.view.quit_app.assert_not_called()
 
 
-@pytest.mark.parametrize("case", ["disabled", "offline", "current", "network", "bad_package", "cancel"])
+@pytest.mark.parametrize("case", ["disabled", "offline", "current", "network", "bad_package"])
 def test_failure_or_opt_out_never_restarts(checker, case):
     if case == "disabled":
         checker.view.options["auto_program_update"] = False
@@ -147,13 +150,7 @@ def test_failure_or_opt_out_never_restarts(checker, case):
         up.check_latest.side_effect = OSError()
     if case == "bad_package":
         up.download.side_effect = up.UpdateError("hash")
-    if case == "cancel":
-        checker.controller.observed_state = None
-        up.cached_setup.return_value = checker.controller.directory / up.SETUP
     checker.start()
-    if case == "cancel":
-        poll_until(checker, lambda: checker.ready)
-        checker.view.options["auto_program_update"] = False
     poll_until(checker, lambda: not checker.active)
     if case in ("offline", "disabled"):
         up.check_latest.assert_not_called()

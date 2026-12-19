@@ -12,8 +12,8 @@ from . import updater
 
 
 def idle(controller):
-    # Both the poller and the UI must have moved past champ select. Do not
-    # interrupt a queue, stale observations, or the separate 101 data refresh.
+    # Keep this helper for callers that need the full no-game state. The update
+    # prompt itself uses a smaller guard so startup data polling cannot hide it.
     return (not controller.updating and not controller.builds_busy
             and controller.observed_state is not None
             and time.monotonic() - controller.observed_at < 4
@@ -102,16 +102,26 @@ class ProgramUpdate:
         self._show("新版已保留，稍后可在助手内继续安装")
 
     def _confirm_install(self, release):
-        """Ask from the Qt thread and never expose the cached file path."""
-        answer = QMessageBox.question(
-            self.view,
-            "海克斯助手有新版本",
-            f"发现助手新版 {release.number}，是否重启助手安装？\n\n"
-            "安装会保留设置、缓存和收藏。正在进行的对局不会被打断。",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            QMessageBox.StandardButton.Yes,
-        )
-        return answer == QMessageBox.StandardButton.Yes
+        """Ask visibly from the Qt thread and never expose the cached path."""
+        # A minimized startup is common when the assistant is launched with
+        # the game. Restore it for this explicit update decision so the user
+        # cannot miss the choice behind the game or taskbar.
+        if self.view.isMinimized() or not self.view.isVisible():
+            self.view.showNormal()
+            self.view.raise_()
+            self.view.activateWindow()
+        box = QMessageBox(self.view)
+        box.setIcon(QMessageBox.Icon.Information)
+        box.setWindowTitle("海克斯助手 · 发现新版本")
+        box.setText(f"发现海克斯助手新版 {release.number}")
+        box.setInformativeText(
+            "现在安装会自动重启助手，设置、缓存和收藏都会保留。\n"
+            "如果正在游戏，请选择下次安装。")
+        install = box.addButton("立即安装", QMessageBox.ButtonRole.AcceptRole)
+        box.addButton("下次安装", QMessageBox.ButtonRole.RejectRole)
+        install.setDefault(True)
+        box.exec()
+        return box.clickedButton() is install
 
     def startup_check(self):
         # Give a previously staged update priority over the daily data refresh.
@@ -144,16 +154,15 @@ class ProgramUpdate:
         # A slow connection or a busy session must never cause the assistant
         # to quit in the middle of a game.  The verified file is retained and
         # will be offered again on the next launch.
-        if (QApplication.activeModalWidget()
-                or QApplication.activePopupWidget() or updater._game_running()):
+        if updater._game_running():
             self.stage(self.ready[1].number, deferred=True)
             return
-        if self.controller.observed_state is None:
-            return
-        if not idle(self.controller):
-            self.stage(self.ready[1].number, deferred=True)
+        # Other assistant dialogs should finish before opening the update
+        # choice. Keep the verified download pending instead of discarding it.
+        if QApplication.activeModalWidget() or QApplication.activePopupWidget():
             return
         path, release = self.ready
+        self._show(f"发现新版 {release.number}，请选择立即安装或下次安装")
         if not self._confirm_install(release):
             self.ready = None
             self.staged = True
