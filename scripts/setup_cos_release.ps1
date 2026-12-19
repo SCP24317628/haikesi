@@ -1,6 +1,6 @@
-[CmdletBinding()]
+﻿[CmdletBinding()]
 param(
-    [ValidatePattern('^[0-9]+\.[0-9]+\.[0-9]+$')][string]$Version = '4.3.6',
+    [ValidatePattern('^[0-9]+\.[0-9]+\.[0-9]+$')][string]$Version = '4.3.8',
     [string]$Installer = '',
     [ValidateSet('ap-guangzhou')][string]$Region = 'ap-guangzhou',
     [string]$CosCli = ''
@@ -49,46 +49,46 @@ $sessionToken = Read-SecretText 'SessionToken（临时密钥必填，没有则�
 $tempRoot = Join-Path ([IO.Path]::GetTempPath()) ("haikesi-cos-" + [guid]::NewGuid().ToString('N'))
 $configPath = Join-Path $tempRoot 'cos.yaml'
 New-Item -ItemType Directory -Path $tempRoot -Force | Out-Null
-$yaml = @"
-cos:
-  base:
-    secretid: $(ConvertTo-YamlDoubleQuoted $secretId)
-    secretkey: $(ConvertTo-YamlDoubleQuoted $secretKey)
-    sessiontoken: $(ConvertTo-YamlDoubleQuoted $sessionToken)
-    protocol: "https"
-    mode: "SecretKey"
-    disableencryption: "true"
-  buckets:
-    - name: $(ConvertTo-YamlDoubleQuoted $bucket)
-      alias: "release"
-      region: $(ConvertTo-YamlDoubleQuoted $Region)
-      endpoint: $(ConvertTo-YamlDoubleQuoted "cos.$Region.myqcloud.com")
-      ofs: false
-      customized: false
-"@
+$yaml = @(
+    'cos:'
+    '  base:'
+    ('    secretid: ' + (ConvertTo-YamlDoubleQuoted $secretId))
+    ('    secretkey: ' + (ConvertTo-YamlDoubleQuoted $secretKey))
+    ('    sessiontoken: ' + (ConvertTo-YamlDoubleQuoted $sessionToken))
+    '    protocol: https'
+    '    mode: SecretKey'
+    '    disableencryption: true'
+    '  buckets:'
+    ('    - name: ' + (ConvertTo-YamlDoubleQuoted $bucket))
+    '      alias: release'
+    ('      region: ' + (ConvertTo-YamlDoubleQuoted $Region))
+    ('      endpoint: ' + (ConvertTo-YamlDoubleQuoted ('cos.{0}.myqcloud.com' -f $Region)))
+    '      ofs: false'
+    '      customized: false'
+) -join [Environment]::NewLine
 [IO.File]::WriteAllText($configPath, $yaml, [Text.UTF8Encoding]::new($false))
 
 try {
-    $bucketUri = "cos://$bucket"
-    $publicBase = "https://$bucket.cos.$Region.myqcloud.com"
-    Write-Host "创建或校验桶 $bucket（$Region）..."
+    $bucketUri = 'cos://{0}' -f $bucket
+    $publicBase = 'https://{0}.cos.{1}.myqcloud.com' -f $bucket, $Region
+    Write-Host ('Creating or checking bucket {0} ({1})...' -f $bucket, $Region)
     & $CosCli -c $configPath mb $bucketUri -r $Region --acl public-read --disable-log 2>&1 | Write-Host
     $mbExit = $LASTEXITCODE
     & $CosCli -c $configPath ls $bucketUri --disable-log 2>&1 | Write-Host
     if ($LASTEXITCODE -ne 0) {
-        throw "无法访问桶 $bucket。创建命令退出码: $mbExit"
+        throw ('Cannot access bucket {0}; create exit code: {1}' -f $bucket, $mbExit)
     }
 
     $publish = Join-Path $scriptRoot 'publish_mirror.ps1'
-    & $publish -Installer $installerPath -Version $Version -BucketUri $bucketUri -PublicBaseUrl "$publicBase/haikesi" -CosCli $CosCli -CosConfigPath $configPath
+    & $publish -Installer $installerPath -Version $Version -BucketUri $bucketUri -PublicBaseUrl ('{0}/haikesi' -f $publicBase) -CosCli $CosCli -CosConfigPath $configPath
     if ($LASTEXITCODE -ne 0) { throw '上传脚本失败' }
 
-    $latest = "$publicBase/haikesi/latest.json"
-    Write-Host "验证公开下载地址: $latest"
+    $latest = '{0}/haikesi/latest.json' -f $publicBase
+    Write-Host ('Checking public manifest URL: {0}' -f $latest)
     $head = Invoke-WebRequest -Uri $latest -Method Head -UseBasicParsing
-    if ($head.StatusCode -ne 200) { throw "latest.json HTTP $($head.StatusCode)" }
-    Write-Host "桶已就绪。安装包地址: $publicBase/haikesi/v$Version/Haikesi-Setup.exe"
-    Write-Host '注意：当前使用 COS 直连地址，尚未接入 CDN。是否能稳定低于 10 秒，需要实际测速后确认。'
+    if ($head.StatusCode -ne 200) { throw 'latest.json HTTP error' }
+    Write-Host ('Bucket ready. Installer URL: {0}/haikesi/v{1}/Haikesi-Setup.exe' -f $publicBase, $Version)
+    Write-Host 'COS direct URL is active. CDN has not been configured. Measure actual download speed before enabling the mirror.'
 }
 finally {
     Remove-Item -LiteralPath $tempRoot -Recurse -Force -ErrorAction SilentlyContinue
