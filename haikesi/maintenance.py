@@ -676,10 +676,10 @@ class MaintenanceDialog(QDialog):
             self._reset(_PAUSED, "busy")
             return
         if self._browser and self._release:
-            if QDesktopServices.openUrl(QUrl(self._release.url)):
+            if QDesktopServices.openUrl(QUrl(self._release.download_url)):
                 self._reset("已交给浏览器下载。下载完成后，请退出助手并双击 Haikesi-Setup.exe 安装。", "browser")
             else:
-                self._message("无法打开浏览器。请复制下方链接下载。\n" + self._release.url)
+                self._message("无法打开浏览器。请复制下方链接下载。\n" + self._release.download_url)
             return
         if self._installer:
             if self._manual:

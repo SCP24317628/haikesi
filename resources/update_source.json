@@ -1,0 +1,6 @@
+{
+  "schema": 1,
+  "enabled": false,
+  "asset_url_template": "",
+  "provider": "腾讯云 COS + CDN"
+}

@@ -1,0 +1,31 @@
+:root {
+  color-scheme: dark;
+  --bg: #061825;
+  --panel: #0d2b3e;
+  --line: #27506a;
+  --text: #eef7fb;
+  --muted: #a7c2d1;
+  --gold: #e9bd6d;
+  --cyan: #5dd9ff;
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: radial-gradient(circle at 78% -10%, #174964, var(--bg) 42%); color: var(--text); font-family: "Microsoft YaHei UI", "Microsoft YaHei", sans-serif; line-height: 1.7; }
+a { color: var(--cyan); text-decoration: none; }
+a:hover { text-decoration: underline; }
+.wrap { width: min(1100px, calc(100% - 40px)); margin: auto; }
+header { border-bottom: 1px solid var(--line); background: rgba(4, 18, 29, .86); }
+nav { min-height: 70px; display: flex; align-items: center; gap: 28px; }
+.brand { color: var(--gold); font-weight: 700; font-size: 21px; margin-right: auto; }
+nav a { color: var(--text); }
+.hero { padding: 80px 0 65px; display: grid; grid-template-columns: 1.25fr .75fr; gap: 42px; align-items: center; }
+h1 { font-size: clamp(36px, 5vw, 64px); line-height: 1.12; margin: 0 0 20px; }
+h2 { color: var(--gold); margin-top: 0; }
+.lead { color: var(--muted); font-size: 19px; max-width: 680px; }
+.button { display: inline-block; background: linear-gradient(#f4d291, #ce9544); color: #102433; font-weight: 700; padding: 12px 23px; border-radius: 5px; margin: 20px 10px 0 0; }
+.button.secondary { background: transparent; border: 1px solid var(--line); color: var(--text); }
+.crystal { min-height: 270px; border: 1px solid #b68b45; background: linear-gradient(145deg, rgba(21, 92, 119, .82), rgba(7, 25, 39, .76)); clip-path: polygon(50% 0, 92% 20%, 100% 50%, 92% 80%, 50% 100%, 8% 80%, 0 50%, 8% 20%); display: grid; place-items: center; font-size: 86px; color: var(--cyan); text-shadow: 0 0 30px #46d6ff; }
+.cards { display: grid; grid-template-columns: repeat(3, 1fr); gap: 18px; padding: 15px 0 70px; }
+.card { background: rgba(13, 43, 62, .8); border: 1px solid var(--line); border-radius: 7px; padding: 22px; }
+.card p, li { color: var(--muted); }
+footer { border-top: 1px solid var(--line); padding: 30px 0; color: var(--muted); font-size: 14px; }
+@media (max-width: 760px) { .hero, .cards { grid-template-columns: 1fr; } nav { gap: 14px; flex-wrap: wrap; padding: 14px 0; } }

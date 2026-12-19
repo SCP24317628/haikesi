@@ -100,6 +100,48 @@ def read_update_log(directory: Path, limit: int = 100) -> list[str]:
         return []
 
 
+def _source_config():
+    """Read the optional, packaged mirror configuration without network access."""
+    root = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parents[1]))
+    path = root / "resources" / "update_source.json"
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        return {}
+    if (not isinstance(data, dict) or data.get("schema") != 1
+            or data.get("enabled") is not True):
+        return {}
+    template = data.get("asset_url_template")
+    if not isinstance(template, str) or template.count("{version}") != 1:
+        return {}
+    remainder = template.replace("{version}", "")
+    # A format expression or a second placeholder must never become a URL.
+    if "{" in remainder or "}" in remainder:
+        return {}
+    try:
+        parsed = urllib.parse.urlsplit(template.replace("{version}", "0.0.0"))
+    except ValueError:
+        return {}
+    if (parsed.scheme != "https" or not parsed.hostname or parsed.username
+            or parsed.password or parsed.query or parsed.fragment
+            or not parsed.path.endswith("/" + SETUP)):
+        return {}
+    return {"template": template}
+
+
+def mirror_url(number):
+    """Return the configured mirror URL, or an empty string when disabled."""
+    try:
+        version(number)
+    except UpdateError:
+        return ""
+    config = _source_config()
+    template = config.get("template")
+    if not template:
+        return ""
+    return template.replace("{version}", number)
+
+
 @dataclass(frozen=True)
 class Release:
     number: str
@@ -115,6 +157,11 @@ class Release:
     @property
     def newer(self):
         return _newer_stable(self.number)
+
+    @property
+    def download_url(self):
+        """Use the configured domestic mirror when enabled, otherwise GitHub."""
+        return mirror_url(self.number) or self.url
 
 
 def parse_release(data):
@@ -143,10 +190,18 @@ def parse_release(data):
     return release
 
 
+def _trusted_asset_url(url):
+    github_asset = re.fullmatch(
+        re.escape(HOME) + r"/download/v[0-9]+(?:\.[0-9]+){2}/" + re.escape(SETUP), url)
+    if github_asset:
+        return True
+    match = re.search(r"/v([0-9]+(?:\.[0-9]+){2})/" + re.escape(SETUP) + r"$", url)
+    return bool(match and url == mirror_url(match.group(1)))
+
+
 def _stream(url, *, metadata=False):
     """Do not forward credentials or follow arbitrary redirects."""
-    allowed = url == API if metadata else re.fullmatch(
-        re.escape(HOME) + r"/download/v[0-9]+(?:\.[0-9]+){2}/" + re.escape(SETUP), url)
+    allowed = url == API if metadata else _trusted_asset_url(url)
     if not allowed:
         raise UpdateError("更新地址不受信任。")
     with requests.Session() as session:
@@ -371,15 +426,30 @@ def download(release, cancel, progress):
     try:
         if folder.resolve() != folder or not safe_label(folder):
             raise UpdateError("下载目录权限异常。")
-        with partial.open("xb") as out:
-            for block in _stream(release.url):
+        sources = [release.download_url]
+        if release.download_url != release.url:
+            sources.append(release.url)
+        last_error = None
+        for source in sources:
+            total = 0
+            try:
+                with partial.open("wb") as out:
+                    for block in _stream(source):
+                        _abort(cancel)
+                        total += len(block)
+                        if total > release.size:
+                            raise UpdateError("安装程序大小异常。")
+                        out.write(block)
+                        progress(total, release.size)
+                verify_download(partial, release)
+                last_error = None
+                break
+            except (OSError, ValueError, UpdateError, requests.RequestException) as exc:
+                last_error = exc
+                partial.unlink(missing_ok=True)
                 _abort(cancel)
-                total += len(block)
-                if total > release.size:
-                    raise UpdateError("安装程序大小异常。")
-                out.write(block)
-                progress(total, release.size)
-        verify_download(partial, release)
+        if last_error is not None:
+            raise last_error
         _abort(cancel)
         # Keep Windows' internet-origin checks for the interactive installer.
         if os.name == "nt":
