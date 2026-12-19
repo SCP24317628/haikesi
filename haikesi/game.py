@@ -27,7 +27,9 @@ LCU_ROUTES = frozenset({
     "/lol-gameflow/v1/gameflow-phase",
     "/lol-champ-select/v1/session",
     _CURRENT_SUMMONER,
+    "/lol-matchmaking/v1/ready-check",
 })
+LCU_WRITE_ROUTES = frozenset({"/lol-matchmaking/v1/ready-check/accept"})
 IN_GAME_PHASES = frozenset({"GameStart", "InProgress", "Reconnect"})
 _CLIENT_NAMES = {"leagueclient.exe", "leagueclientux.exe", "leagueclientuxrender.exe"}
 _AUTH_CLIENT_NAMES = frozenset({"leagueclient.exe", "leagueclientux.exe"})
@@ -793,6 +795,50 @@ class GameClient:
         if route not in LCU_ROUTES:
             raise _LCUError("本地客户端请求未允许")
         return self._read(route)
+
+    def _write(self, route: str, payload=None) -> None:
+        """Write only to an explicitly allowlisted local-client action."""
+        connection = self._connection
+        if connection is None or route not in LCU_WRITE_ROUTES:
+            raise _LCUError("本地客户端请求未允许")
+        try:
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", InsecureRequestWarning)
+                response = self._session.post(
+                    f"https://127.0.0.1:{connection.port}{route}",
+                    json=payload if payload is not None else {},
+                    auth=("riot", connection.password), verify=False,
+                    timeout=(.7, 1.2), allow_redirects=False,
+                )
+            try:
+                if response.status_code not in (200, 201, 202, 204):
+                    raise _LCUError("本地客户端拒绝了操作")
+            finally:
+                response.close()
+        except (requests.Timeout, requests.ConnectionError):
+            raise _TransientLCUError("本地客户端连接超时或中断") from None
+        except (requests.RequestException, OSError):
+            raise _LCUError("本地客户端连接失败") from None
+
+    def accept_ready_check(self) -> bool:
+        """Accept the current matchmaking prompt once, through LCU only."""
+        try:
+            ready = self._get("/lol-matchmaking/v1/ready-check")
+        except (_LCUError, _TransientLCUError):
+            return False
+        if not isinstance(ready, dict):
+            return False
+        phase = str(ready.get("state") or "")
+        response = str(ready.get("playerResponse") or "")
+        if phase not in {"InProgress", "Found", "WaitingForAccept"}:
+            return False
+        if response in {"Accepted", "Declined"}:
+            return False
+        try:
+            self._write("/lol-matchmaking/v1/ready-check/accept")
+        except (_LCUError, _TransientLCUError):
+            return False
+        return True
 
     def _read(self, route: str, *, session=None) -> Any:
         connection = self._connection

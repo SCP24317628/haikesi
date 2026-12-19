@@ -31,6 +31,14 @@
 
 ## 发布流程
 
+首次创建广州桶并上传当前安装包，可以使用仓库内的本机脚本。脚本在终端中读取密钥，使用临时配置文件，上传完成后删除该文件。
+
+```powershell
+pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/setup_cos_release.ps1 -Version 4.3.6
+```
+
+脚本会创建公有读桶并校验 `latest.json`。当前脚本使用 COS 直连地址，是否稳定达到 10 秒以内需要以实际三次下载测速为准。接入 CDN 后，客户端配置中的 `asset_url_template` 再切换到 CDN 地址。
+
 ```powershell
 pwsh scripts/publish_mirror.ps1 `
   -Installer delivery/<build>/archives/Haikesi-Setup.exe `

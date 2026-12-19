@@ -44,6 +44,7 @@ def state_dir() -> Path:
 
 DEFAULTS = {"auto_update": True, "game_root": "", "manual_hero": "",
             "manual_mode": False, "paused": False}
+OPTIONAL_DEFAULTS = {"auto_accept": True}
 
 
 class Settings:
@@ -53,7 +54,7 @@ class Settings:
         try:
             loaded = json.loads(self.path.read_text(encoding="utf-8"))
             if isinstance(loaded, dict):
-                for k, default in DEFAULTS.items():
+                for k, default in {**DEFAULTS, **OPTIONAL_DEFAULTS}.items():
                     value = loaded.get(k)
                     if type(value) is not type(default):
                         continue
@@ -68,10 +69,14 @@ class Settings:
         self.values["manual_mode"] = False
 
     def get(self, key):
-        return self.values[key]
+        if key in self.values:
+            return self.values[key]
+        if key in OPTIONAL_DEFAULTS:
+            return OPTIONAL_DEFAULTS[key]
+        raise KeyError(key)
 
     def set(self, key, value):
-        if key not in DEFAULTS:
+        if key not in DEFAULTS and key not in OPTIONAL_DEFAULTS:
             raise KeyError(key)
         self.values[key] = value
         atomic_json(self.path, self.values)

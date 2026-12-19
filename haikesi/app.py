@@ -248,6 +248,61 @@ class SettingsDialog(QDialog):
         self.tabs = QTabWidget()
         body.addWidget(self.tabs, 1)
         opts = read_options(settings)
+        self.controls = {}
+
+        general = QWidget()
+        self.tabs.addTab(general, "常规")
+        form = QVBoxLayout(general)
+        form.setContentsMargins(0, 16, 0, 4)
+        form.setSpacing(13)
+        keys = QFrame()
+        keys.setObjectName("inset")
+        grid = QGridLayout(keys)
+        grid.setContentsMargins(16, 12, 16, 14)
+        grid.setVerticalSpacing(12)
+        grid.setColumnStretch(0, 1)
+        for i, (title, key) in enumerate((("查看记分板旁的本局速览，松开即收起", "按住 Tab"),
+                                           ("打开游戏商店查看出装", "P"))):
+            grid.addWidget(label(title), i, 0)
+            grid.addWidget(label(key, "status"), i, 1, Qt.AlignmentFlag.AlignRight)
+        form.addWidget(keys)
+        row = QHBoxLayout()
+        row.addWidget(label("识别速度"), 1)
+        self.speed = QComboBox()
+        self.speed.setAccessibleName("识别速度")
+        self.speed.addItems(["节能", "均衡", "敏捷"])
+        self.speed.setCurrentIndex(opts["speed"])
+        self.speed.setFixedWidth(155)
+        row.addWidget(self.speed)
+        form.addLayout(row)
+        self.auto_accept = QCheckBox("自动接受匹配对局")
+        self.auto_accept.setToolTip("检测到英雄联盟的准备接受窗口后，通过客户端接口自动点击“接受”。")
+        self.auto_accept.setChecked(bool(settings.get("auto_accept")))
+        form.addWidget(self.auto_accept)
+        self.auto = QCheckBox("启动时自动更新英雄和强化资料（每天一次，对局中暂停）")
+        self.auto.setChecked(bool(settings.get("auto_update")))
+        form.addWidget(self.auto)
+        for k, title in (("auto_program_update", "启动时检查新版，确认后重启安装"),
+                         ("tray", "关闭主窗口时收至托盘")):
+            field = self.controls[k] = QCheckBox(title)
+            field.setChecked(opts[k])
+            form.addWidget(field)
+        form.addStretch()
+        row = QHBoxLayout()
+        row.addWidget(label("游戏目录"))
+        self.path = QLineEdit(settings.get("game_root"))
+        self.path.setAccessibleName("游戏目录")
+        self.path.setPlaceholderText("自动查找。找不到游戏时再选择 Game 文件夹")
+        self.path.setClearButtonEnabled(True)
+        row.addWidget(self.path, 1)
+        row.addWidget(button("选择文件夹", self.browse))
+        form.addLayout(row)
+        folders = QHBoxLayout()
+        folders.addStretch()
+        folders.addWidget(button("打开本机数据文件夹",
+                                 lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(settings.path.parent))), "link"))
+        form.addLayout(folders)
+
         hints = QWidget()
         self.tabs.addTab(hints, "候选提示")
         layout = QVBoxLayout(hints)
@@ -255,7 +310,6 @@ class SettingsDialog(QDialog):
         layout.setSpacing(9)
         self.preview = BadgePreview()
         layout.addWidget(self.preview, 1)
-        self.controls = {}
 
         def choice(key, title):
             combo = self.controls[key] = QComboBox()
@@ -323,54 +377,6 @@ class SettingsDialog(QDialog):
         panels.addWidget(label("装备栏会根据商店留白缩小。位置不足时只显示装备图标，仍放不下时暂时隐藏。", "note", True))
         self.refresh_layout()
 
-        general = QWidget()
-        self.tabs.addTab(general, "常规")
-        form = QVBoxLayout(general)
-        form.setContentsMargins(0, 16, 0, 4)
-        form.setSpacing(13)
-        keys = QFrame()
-        keys.setObjectName("inset")
-        grid = QGridLayout(keys)
-        grid.setContentsMargins(16, 12, 16, 14)
-        grid.setVerticalSpacing(12)
-        grid.setColumnStretch(0, 1)
-        for i, (title, key) in enumerate((("查看记分板旁的本局速览，松开即收起", "按住 Tab"),
-                                           ("打开游戏商店查看出装", "P"))):
-            grid.addWidget(label(title), i, 0)
-            grid.addWidget(label(key, "status"), i, 1, Qt.AlignmentFlag.AlignRight)
-        form.addWidget(keys)
-        row = QHBoxLayout()
-        row.addWidget(label("识别速度"), 1)
-        self.speed = QComboBox()
-        self.speed.setAccessibleName("识别速度")
-        self.speed.addItems(["节能", "均衡", "敏捷"])
-        self.speed.setCurrentIndex(opts["speed"])
-        self.speed.setFixedWidth(155)
-        row.addWidget(self.speed)
-        form.addLayout(row)
-        self.auto = QCheckBox("启动时自动更新英雄和强化资料（每天一次，对局中暂停）")
-        self.auto.setChecked(bool(settings.get("auto_update")))
-        form.addWidget(self.auto)
-        for k, title in (("auto_program_update", "启动时检查新版，确认后重启安装"),
-                         ("tray", "关闭主窗口时收至托盘")):
-            field = self.controls[k] = QCheckBox(title)
-            field.setChecked(opts[k])
-            form.addWidget(field)
-        form.addStretch()
-        row = QHBoxLayout()
-        row.addWidget(label("游戏目录"))
-        self.path = QLineEdit(settings.get("game_root"))
-        self.path.setAccessibleName("游戏目录")
-        self.path.setPlaceholderText("自动查找。找不到游戏时再选择 Game 文件夹")
-        self.path.setClearButtonEnabled(True)
-        row.addWidget(self.path, 1)
-        row.addWidget(button("选择文件夹", self.browse))
-        form.addLayout(row)
-        folders = QHBoxLayout()
-        folders.addStretch()
-        folders.addWidget(button("打开本机数据文件夹",
-                                 lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(settings.path.parent))), "link"))
-        form.addLayout(folders)
         report = QWidget()
         self.tabs.addTab(report, "快捷键")
         report_layout = QVBoxLayout(report)
@@ -451,6 +457,7 @@ class SettingsDialog(QDialog):
         try:
             atomic_json(self.settings.path.with_name("display.json"), opts)
             self.settings.set("auto_update", self.auto.isChecked())
+            self.settings.set("auto_accept", self.auto_accept.isChecked())
             self.settings.set("game_root", path)
         except OSError:
             QMessageBox.warning(self, "保存失败", "请检查本地数据目录写入权限。")
@@ -512,7 +519,7 @@ class MainWindow(QMainWindow):
         self.program_status.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.program_status.hide()
         side.addWidget(self.program_status)
-        self.maintenance = button("  帮助与更新", None, "nav", "help", 23)
+        self.maintenance = button("  帮助与助手更新", None, "nav", "help", 23)
         self.maintenance.setToolTip("查看使用说明、解决常见问题或更新助手")
         settings_btn = button("  设置", self.show_settings,"nav","gear",23)
         for btn in (self.maintenance, settings_btn):
@@ -541,7 +548,7 @@ class MainWindow(QMainWindow):
         head.addWidget(self.status,5)
         self.pause = button("暂停识别", lambda: self.pause_requested.emit())
         head.addWidget(self.pause)
-        self.update_button = button("更新数据", lambda: self.update_requested.emit(),"primary")
+        self.update_button = button("更新胜率数据", lambda: self.update_requested.emit(),"primary")
         self.update_button.setFixedWidth(112)
         self.update_button.setToolTip("更新腾讯 101 资料。专项统计、下轮品质概率和强化联动随助手版本更新。")
         head.addWidget(self.update_button)
@@ -582,10 +589,6 @@ class MainWindow(QMainWindow):
         info.addWidget(self.shop,1)
         self.game_info.hide()
         body.addWidget(self.game_info)
-        self.manual_mode = QCheckBox("手动确认海克斯大乱斗")
-        self.manual_mode.setToolTip("游戏已开始但助手没有连接时，先选择英雄，再开启手动识别。")
-        self.manual_mode.toggled.connect(self.manual_mode_changed)
-        self.manual_mode.toggled.connect(lambda enabled: self.home_link.setVisible(not enabled and self.game_info.isHidden()))
         self.tabs = Pages(nav)
         self.start = QStackedWidget()
         self.lobby = Lobby(store)
@@ -630,9 +633,8 @@ class MainWindow(QMainWindow):
         self.tabs.currentChanged.connect(self.page_changed)
         self.recovery = QFrame()
         help_row = QHBoxLayout(self.recovery)
-        help_row.setContentsMargins(0,0,0,0)
-        help_row.addWidget(self.manual_mode)
-        help_row.addWidget(label("连接不上时，选好英雄再勾选。重启助手后自动关闭。", "muted", True), 1)
+        help_row.setContentsMargins(0, 0, 0, 0)
+        help_row.addWidget(label("无法自动识别时，可在顶部搜索英雄查看资料。", "muted", True), 1)
         self.recovery.hide()
         body.addWidget(self.recovery)
         self.download = label("腾讯 101 日期  " + data_date(store.metadata("augment_rank")), "download", True)
@@ -707,12 +709,12 @@ class MainWindow(QMainWindow):
         self.status_detail.setText(detail)
         self.status_detail.setVisible(attention)
         self.game_info.setVisible(running)
-        self.home_link.setVisible(not running and not self.manual_mode.isChecked())
+        self.home_link.setVisible(not running)
 
     def update_status(self, phase, text, percent_done=None):
         busy = phase in ("checking", "working")
         caption = {"checking": "正在检查…", "working": "更新中…" if percent_done is None else f"更新中 {percent_done}%",
-                   "queued": "已排队", "error": "重试更新", "offline": "离线模式"}.get(phase, "更新数据")
+                   "queued": "已排队", "error": "重试更新", "offline": "离线模式"}.get(phase, "更新胜率数据")
         self.update_button.setText(caption)
         self.update_button.setEnabled(not busy and phase not in ("queued", "offline"))
         if self.download.property("phase") != phase:
@@ -811,7 +813,7 @@ class MainWindow(QMainWindow):
                  '<p>确认拿到「命运之武器」后，首件传说装备提示会显示 8 秒。按 P 打开商店，上方保留本英雄的常规出装，左侧同时列出有记录的全部首件选项。'
                  '仅出现在候选中或本英雄没有样本时，不推荐首件。如未识别，可在「本局强化」补记。助手不会改写游戏配装。</p>',
                  '<p style="color:#efd196">' + escape(label) + '</p>',
-                 '<p>“更新数据”刷新腾讯 101 资料。专项统计随助手版本提供。资料由 czgreat 发布，按 CC BY-NC 4.0 许可摘编，'
+                 '<p>“更新胜率数据”刷新腾讯 101 资料。专项统计随助手版本提供。资料由 czgreat 发布，按 CC BY-NC 4.0 许可摘编，'
                  '保留原始场次和胜场，计算负场与胜率。仅供非商业使用。<br>'
                  '<a style="color:#73dbe5" href="https://github.com/czgreat/aramhex-data/tree/data-v27">查看原始数据与口径</a>'
                  '　<a style="color:#73dbe5" href="https://creativecommons.org/licenses/by-nc/4.0/">许可说明</a></p>',

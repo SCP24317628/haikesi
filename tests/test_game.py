@@ -254,6 +254,26 @@ def test_discovery_validates_lockfile_and_executable(tmp_path, monkeypatch):
     client.close()
 
 
+def test_accept_ready_check_uses_only_current_lcu_action(client, monkeypatch):
+    calls = []
+    monkeypatch.setattr(client, "_get", lambda route: {
+        "state": "InProgress", "playerResponse": "None"
+    } if route == "/lol-matchmaking/v1/ready-check" else None)
+    monkeypatch.setattr(client, "_write", lambda route, payload=None: calls.append((route, payload)))
+    assert client.accept_ready_check()
+    assert calls == [("/lol-matchmaking/v1/ready-check/accept", None)]
+
+
+def test_accept_ready_check_does_not_repeat_an_accepted_prompt(client, monkeypatch):
+    monkeypatch.setattr(client, "_get", lambda route: {
+        "state": "InProgress", "playerResponse": "Accepted"
+    })
+    write = Mock()
+    monkeypatch.setattr(client, "_write", write)
+    assert not client.accept_ready_check()
+    write.assert_not_called()
+
+
 def test_malformed_lcu_response_returns_safe_disconnected(client, monkeypatch):
     values = state_payload()
     values["/lol-gameflow/v1/session"] = {"gameData": ["bad"]}

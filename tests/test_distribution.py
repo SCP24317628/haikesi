@@ -46,6 +46,9 @@ def test_download_falls_back_to_github_when_mirror_is_unavailable(tmp_path, monk
     _mirror(tmp_path, monkeypatch)
     monkeypatch.setattr(up, "update_root", lambda *, download_only=False: root)
     monkeypatch.setattr(up, "safe_label", lambda path: True)
+    monkeypatch.setattr(up, "__version__", "4.3.6")
+    # Simulate an installed build older than the release while the downloaded
+    # installer itself reports the release version during verification.
     monkeypatch.setattr(up, "_pe_versions", lambda path: [up.version("4.3.7") + (0,)] * 2)
     content = b"verified installer"
     release = up.Release("4.3.7", len(content), hashlib.sha256(content).hexdigest())

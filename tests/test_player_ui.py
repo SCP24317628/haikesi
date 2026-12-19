@@ -186,7 +186,7 @@ if __name__ == "__main__":
         assert badge_height(d.preview.row, d.preview.options) == 54
         assert badge_height({"skill_key": "Q"}, d.preview.options) == 82
         assert "x" not in d.controls and "y" not in d.controls
-        d.tabs.setCurrentIndex(1)
+        d.tabs.setCurrentIndex(d.tabs.indexOf(d.layout_preview.parentWidget()))
         app.processEvents()
         for key in ("shop_align", "shop_size", "tab_side"):
             previous = d.layout_preview.grab().toImage()
@@ -213,7 +213,7 @@ if __name__ == "__main__":
                 return
             d.controls["font"].setValue(115)
             assert not hasattr(d, "hotkey")
-            d.tabs.setCurrentIndex(2)
+            d.tabs.setCurrentIndex(d.tabs.indexOf(d.speed.parentWidget()))
             general.extend(w.text() for w in d.tabs.currentWidget().findChildren(QLabel))
             d.save.click()
 

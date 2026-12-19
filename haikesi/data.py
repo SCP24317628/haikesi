@@ -25,7 +25,7 @@ from pathlib import Path
 from typing import Callable
 
 SOURCE = "腾讯101"
-UPDATE_BUDGET = 27.0  # Leave room for the GUI to present the result within 30 s.
+UPDATE_BUDGET = 14.0  # The GUI watchdog adds at most one second, keeping the wait within 15 s.
 GTIMG = "https://game.gtimg.cn/images/lol/act/img"
 ODP = "https://mlol.qt.qq.com/go/battle_info/odp_proxy"
 REFERER = "https://101.qq.com/"

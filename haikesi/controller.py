@@ -500,6 +500,7 @@ class Controller(QObject):
         self.input_timer.timeout.connect(self.step_report_input)
         self.match_request = self.report_client = None
         self.match_cooldown = self.observed_at = 0.
+        self.ready_accept_at = 0.0
         self.match_scope = self.match_registered = False
         self.shortcut_scope = None
         self.guide_timer = QTimer(self)
@@ -1178,6 +1179,13 @@ class Controller(QObject):
                 previous_path = path
             try:
                 observed = client.poll()
+                if self.settings.get("auto_accept") and observed.phase == "ReadyCheck":
+                    now = time.monotonic()
+                    if now >= self.ready_accept_at:
+                        client.accept_ready_check()
+                        self.ready_accept_at = now + 1.0
+                elif observed.phase != "ReadyCheck":
+                    self.ready_accept_at = 0.0
                 if observed.in_game:
                     self.cancel_update.set()
                 observed = resolver.resolve(observed, win.find_game_window(), self.store.heroes())
@@ -1307,8 +1315,7 @@ class Controller(QObject):
                       else "点击「选人搭配」查看阵容、备选英雄和核心强化。")
         elif self.pure_mode and s.phase == "ChampSelect" and s.connected and s.queue_id is None and s.draft_slots:
             message = "正在选人 · 模式未确认"
-            detail = ("切回选人界面查看英雄胜率。" if self.settings.get("manual_mode") else
-                      "若本局是海克斯大乱斗，请在「推荐说明」勾选「手动确认海克斯大乱斗」。")
+            detail = "切回选人界面查看英雄胜率。若客户端仍未提供英雄，可在顶部搜索框选择英雄。"
         elif s.connected:
             message = "已连接英雄联盟" if s.is_hex else "等待海克斯大乱斗"
             if s.queue_id is not None and not s.is_hex:
@@ -1719,7 +1726,7 @@ class Controller(QObject):
         self.update_deadline = deadline = started + UPDATE_BUDGET
         self.cancel_update = request = threading.Event()
         priority = self.active_hero
-        self.view.update_status("checking", "正在检查腾讯 101 数据，最多等待 30 秒。")
+        self.view.update_status("checking", "正在检查腾讯 101 数据，最多等待 15 秒。")
 
         def progress(event):
             self.events.progress.emit({**event, "request": request})

@@ -5,6 +5,7 @@ param(
     [Parameter(Mandatory=$true)][string]$BucketUri,
     [Parameter(Mandatory=$true)][string]$PublicBaseUrl,
     [string]$CosCli = 'coscli',
+    [string]$CosConfigPath = '',
     [string]$ReleaseUrl = ''
 )
 
@@ -27,12 +28,18 @@ $manifest = [ordered]@{
     release = $(if ($ReleaseUrl) { $ReleaseUrl } else { "https://github.com/SCP24317628/haikesi/releases/tag/v$Version" })
 }
 $temp = Join-Path ([IO.Path]::GetTempPath()) ("haikesi-manifest-$Version.json")
+$cosArgs = @()
+if ($CosConfigPath) {
+    $configPath = [IO.Path]::GetFullPath($CosConfigPath)
+    if (-not (Test-Path -LiteralPath $configPath -PathType Leaf)) { throw "COS config not found: $configPath" }
+    $cosArgs += @('-c', $configPath)
+}
 try {
     [IO.File]::WriteAllText($temp, ($manifest | ConvertTo-Json -Depth 3), [Text.UTF8Encoding]::new($false))
     $remoteDir = "$($BucketUri.TrimEnd('/'))/haikesi/v$Version"
-    & $CosCli cp $installerPath "$remoteDir/Haikesi-Setup.exe"
+    & $CosCli @cosArgs cp $installerPath "$remoteDir/Haikesi-Setup.exe"
     if ($LASTEXITCODE -ne 0) { throw 'coscli failed to upload the installer' }
-    & $CosCli cp $temp "$($BucketUri.TrimEnd('/'))/haikesi/latest.json"
+    & $CosCli @cosArgs cp $temp "$($BucketUri.TrimEnd('/'))/haikesi/latest.json"
     if ($LASTEXITCODE -ne 0) { throw 'coscli failed to upload latest.json' }
     Write-Output ($manifest | ConvertTo-Json -Depth 3)
 }

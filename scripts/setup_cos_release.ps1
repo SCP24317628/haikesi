@@ -1,0 +1,98 @@
+[CmdletBinding()]
+param(
+    [ValidatePattern('^[0-9]+\.[0-9]+\.[0-9]+$')][string]$Version = '4.3.6',
+    [string]$Installer = '',
+    [ValidateSet('ap-guangzhou')][string]$Region = 'ap-guangzhou',
+    [string]$CosCli = ''
+)
+
+$ErrorActionPreference = 'Stop'
+$scriptRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
+$repoRoot = Split-Path -Parent $scriptRoot
+if (-not $CosCli) { $CosCli = Join-Path (Split-Path -Parent $repoRoot) 'tools\coscli\coscli.exe' }
+if (-not (Test-Path -LiteralPath $CosCli -PathType Leaf)) { throw "coscli not found: $CosCli" }
+
+if (-not $Installer) {
+    $candidate = Join-Path $repoRoot "delivery\update-flow-$Version\archives\Haikesi-Setup.exe"
+    if (Test-Path -LiteralPath $candidate -PathType Leaf) { $Installer = $candidate }
+}
+if (-not $Installer) { $Installer = Read-Host '安装包路径（文件名必须为 Haikesi-Setup.exe）' }
+$installerPath = [IO.Path]::GetFullPath($Installer)
+if (-not (Test-Path -LiteralPath $installerPath -PathType Leaf)) { throw "Installer not found: $installerPath" }
+if ((Get-Item -LiteralPath $installerPath).Name -ne 'Haikesi-Setup.exe') { throw 'Installer must be named Haikesi-Setup.exe' }
+
+function ConvertTo-YamlDoubleQuoted([string]$Value) {
+    if ($null -eq $Value) { return '""' }
+    return '"' + $Value.Replace('\', '\\').Replace('"', '\"').Replace("`r", '').Replace("`n", '\n') + '"'
+}
+function Read-SecretText([string]$Prompt, [switch]$Optional) {
+    $secure = Read-Host -Prompt $Prompt -AsSecureString
+    $ptr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($secure)
+    try { return [Runtime.InteropServices.Marshal]::PtrToStringBSTR($ptr) }
+    finally { [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($ptr) }
+}
+
+$appid = Read-Host '腾讯云 AppID（控制台“账号信息”中的数字）'
+if ($appid -notmatch '^[0-9]+$') { throw 'AppID 必须是数字' }
+$defaultBucket = "haikesi-release-$appid"
+$bucketBase = Read-Host "桶名称前缀（回车使用 $defaultBucket）"
+if (-not $bucketBase) { $bucketBase = $defaultBucket }
+$bucket = if ($bucketBase -match "-$appid$") { $bucketBase } else { "$bucketBase-$appid" }
+if ($bucket -notmatch '^[a-z0-9][a-z0-9-]{1,48}-[0-9]+$') { throw "桶名格式不合法: $bucket" }
+
+$secretId = Read-Host 'SecretId'
+if (-not $secretId) { throw 'SecretId 不能为空' }
+$secretKey = Read-SecretText 'SecretKey（输入时不会回显）'
+if (-not $secretKey) { throw 'SecretKey 不能为空' }
+$sessionToken = Read-SecretText 'SessionToken（临时密钥必填，没有则直接回车）'
+
+$tempRoot = Join-Path ([IO.Path]::GetTempPath()) ("haikesi-cos-" + [guid]::NewGuid().ToString('N'))
+$configPath = Join-Path $tempRoot 'cos.yaml'
+New-Item -ItemType Directory -Path $tempRoot -Force | Out-Null
+$yaml = @"
+cos:
+  base:
+    secretid: $(ConvertTo-YamlDoubleQuoted $secretId)
+    secretkey: $(ConvertTo-YamlDoubleQuoted $secretKey)
+    sessiontoken: $(ConvertTo-YamlDoubleQuoted $sessionToken)
+    protocol: "https"
+    mode: "SecretKey"
+    disableencryption: "true"
+  buckets:
+    - name: $(ConvertTo-YamlDoubleQuoted $bucket)
+      alias: "release"
+      region: $(ConvertTo-YamlDoubleQuoted $Region)
+      endpoint: $(ConvertTo-YamlDoubleQuoted "cos.$Region.myqcloud.com")
+      ofs: false
+      customized: false
+"@
+[IO.File]::WriteAllText($configPath, $yaml, [Text.UTF8Encoding]::new($false))
+
+try {
+    $bucketUri = "cos://$bucket"
+    $publicBase = "https://$bucket.cos.$Region.myqcloud.com"
+    Write-Host "创建或校验桶 $bucket（$Region）..."
+    & $CosCli -c $configPath mb $bucketUri -r $Region --acl public-read --disable-log 2>&1 | Write-Host
+    $mbExit = $LASTEXITCODE
+    & $CosCli -c $configPath ls $bucketUri --disable-log 2>&1 | Write-Host
+    if ($LASTEXITCODE -ne 0) {
+        throw "无法访问桶 $bucket。创建命令退出码: $mbExit"
+    }
+
+    $publish = Join-Path $scriptRoot 'publish_mirror.ps1'
+    & $publish -Installer $installerPath -Version $Version -BucketUri $bucketUri -PublicBaseUrl "$publicBase/haikesi" -CosCli $CosCli -CosConfigPath $configPath
+    if ($LASTEXITCODE -ne 0) { throw '上传脚本失败' }
+
+    $latest = "$publicBase/haikesi/latest.json"
+    Write-Host "验证公开下载地址: $latest"
+    $head = Invoke-WebRequest -Uri $latest -Method Head -UseBasicParsing
+    if ($head.StatusCode -ne 200) { throw "latest.json HTTP $($head.StatusCode)" }
+    Write-Host "桶已就绪。安装包地址: $publicBase/haikesi/v$Version/Haikesi-Setup.exe"
+    Write-Host '注意：当前使用 COS 直连地址，尚未接入 CDN。是否能稳定低于 10 秒，需要实际测速后确认。'
+}
+finally {
+    Remove-Item -LiteralPath $tempRoot -Recurse -Force -ErrorAction SilentlyContinue
+    $secretId = $null
+    $secretKey = $null
+    $sessionToken = $null
+}
