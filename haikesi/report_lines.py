@@ -41,12 +41,13 @@ def opponent_lines(hero_ids, rows, limit):
     """Use the same relative ranks as the allied report, ordered by title."""
     rows = clean_rows(rows, limit)
     names = [champion_name(h) for h in hero_ids]
-    if (len(names) != 5 or len(rows) != 5 or not all(rows)
+    if (not 1 <= len(names) <= 5 or len(rows) != len(names) or not all(rows)
             or not all(names) or len(set(names)) != len(names)):
         raise ValueError("对方英雄或战绩不完整")
     ranked = {icon: f"{name} | {_stats_text(row)}"
               for icon, name, row in zip(labels(rows), names, rows, strict=True)}
-    return "\n".join(f"{title} {ranked[icon]}" for icon, title in _MATCH_TITLES.items())
+    return "\n".join(f"{title} {ranked[icon]}"
+                     for icon, title in list(_MATCH_TITLES.items())[:len(names)])
 
 
 def valid_opponent_line(line):
@@ -63,7 +64,8 @@ def _match_opponent_name(value):
 
 def valid_opponent_lines(text, hero_ids):
     """Only accept the expected ranks and each of the verified enemy champions once."""
-    if not isinstance(text, str) or len(text) > 65 * 5 or len(hero_ids) != 5:
+    if (not isinstance(text, str) or not 1 <= len(hero_ids) <= 5
+            or len(text) > 65 * len(hero_ids)):
         return False
     names = {champion_name(h) for h in hero_ids}
     lines = text.split("\n")

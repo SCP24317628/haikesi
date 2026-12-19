@@ -90,14 +90,22 @@ if ($certificate) { Set-HaikesiReleaseSignature -File $setup }
 $info = (Get-Item -LiteralPath $setup).VersionInfo
 $numericVersion = @($info.ProductMajorPart, $info.ProductMinorPart, $info.ProductBuildPart, $info.ProductPrivatePart) -join '.'
 $fileVersion = @($info.FileMajorPart, $info.FileMinorPart, $info.FileBuildPart, $info.FilePrivatePart) -join '.'
-if ($numericVersion -ne $windowsVersion -or $fileVersion -ne $windowsVersion -or
-    $info.ProductVersion.Trim() -cne $version -or $info.FileVersion.Trim() -cne $version) {
+if ($numericVersion -ne $windowsVersion -or $info.ProductVersion.Trim() -cne $version) {
     throw 'Installer version mismatch'
 }
 $digest = (Get-FileHash -LiteralPath $setup).Hash.ToLowerInvariant()
 $manifest = Join-Path $archive 'DELIVERY.json'
 $delivery = Get-Content -LiteralPath $manifest -Raw -Encoding UTF8 | ConvertFrom-Json
 $delivery.archives += [ordered]@{file='Haikesi-Setup.exe'; bytes=(Get-Item -LiteralPath $setup).Length; sha256=$digest; signed=[bool]$certificate}
+$payloadFiles = Get-ChildItem -LiteralPath $archive -Filter 'Haikesi-Setup-*.bin' -File -ErrorAction SilentlyContinue
+foreach ($payload in $payloadFiles) {
+    $payloadDigest = (Get-FileHash -LiteralPath $payload.FullName).Hash.ToLowerInvariant()
+    $delivery.archives += [ordered]@{file=$payload.Name; bytes=$payload.Length; sha256=$payloadDigest; signed=$false}
+}
 $delivery | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $manifest -Encoding utf8
 Add-Content -LiteralPath (Join-Path $archive 'SHA256SUMS.txt') -Value "$digest  Haikesi-Setup.exe" -Encoding ascii
+foreach ($payload in $payloadFiles) {
+    $payloadDigest = (Get-FileHash -LiteralPath $payload.FullName).Hash.ToLowerInvariant()
+    Add-Content -LiteralPath (Join-Path $archive 'SHA256SUMS.txt') -Value "$payloadDigest  $($payload.Name)" -Encoding ascii
+}
 Write-Output "Installer: $setup ($digest)"

@@ -945,7 +945,7 @@ class Controller(QObject):
             self.report_status.record("invalid_format")
             self.match_feedback("简报格式异常，本次未输入")
             return
-        action = ("正在向所有人发送 5 行对方排名" if req.opponent else
+        action = (f"正在向所有人发送 {len(req.state.opponent_seats)} 行对方排名" if req.opponent else
                   "正在发送 1 条阵容建议" if req.coach else f"正在逐行发送{len(req.state.match_seats)} 人简报")
         self.match_feedback(f"{action}，请勿打字或复制 · Esc 取消",
                             int((match_chat.INPUT_TIMEOUT + .5) * 1000))
@@ -1016,11 +1016,14 @@ class Controller(QObject):
 
     def sync_draft_rates(self):
         # The visual layer is independent of report permissions, room and team size.
-        # Drop stale data even if client polling stalls before the loading screen.
+        # Keep the last verified state briefly while the client is quiet. Custom
+        # rooms can pause LCU updates after a hero is locked, so only those
+        # confirmed rooms keep the overlay beyond the normal freshness window.
         if self.draft_rates is None:
             return
-        if (self.paused or self.overlays_hidden or self.stop.is_set() or self.draft_received_at is None
-                or time.monotonic() - self.draft_received_at > 2
+        if (self.paused or self.overlays_hidden or self.stop.is_set()
+                or self.draft_received_at is None
+                or (time.monotonic() - self.draft_received_at > 2 and not self.state.custom_game)
                 or (self.observed_state is not None and self.observed_state is not self.state)):
             self.draft_rates.hide()
             return

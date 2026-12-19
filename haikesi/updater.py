@@ -32,9 +32,10 @@ FOLDER = re.compile(r"setup-[a-z0-9_]{8}")
 EVENTS = {
     "startup": "启动时检查 GitHub 正式版",
     "background": "更新超过 10 秒，继续在后台处理",
-    "deferred": "当前不适合升级，保留安装包到下次启动",
-    "staged": "已预下载并校验，下次启动安装",
-    "cached": "已复用校验通过的安装包",
+    "deferred": "当前不适合升级，保留更新到下次启动确认",
+    "staged": "已预下载并校验，等待助手内确认",
+    "cached": "已复用校验通过的更新",
+    "declined": "用户选择稍后安装，保留更新到下次启动",
     "automatic": "已请求 Windows 更新并重新启动助手",
     "check": "手动检查 GitHub 正式版",
     "current": "当前版本无需更新",
@@ -252,8 +253,12 @@ def update_root(*, download_only=False):
             with tempfile.TemporaryFile(dir=root):
                 pass
             return root
-        except OSError:
-            pass  # A read-only installation can still use the local profile.
+        except OSError as exc:
+            # Installed users must keep update files beside the application.
+            # Falling back to LocalAppData made the download appear in an
+            # unrelated C: path and prevented the in-app handoff from being
+            # predictable.
+            raise UpdateError("无法写入安装目录下的 update 文件夹。") from exc
     buf = ctypes.create_unicode_buffer(32768)
     if ctypes.WinDLL("shell32").SHGetFolderPathW(None, 28, None, 0, buf) != 0 or not buf.value:
         raise UpdateError("无法定位本机用户目录。")
@@ -424,11 +429,16 @@ def launch_upgrade(path, release, minimized):
         verify_download(path, release)
         if _game_running():
             raise UpdateError("对局已开始，暂缓安装。")
+        # Keep Inno's self-extraction and rollback files on the installation
+        # drive.  The previous process-wide TEMP location could resolve to a
+        # restricted C: profile directory and leave an is-*.tmp failure.
+        temp_root = _installer_temp(update_root(download_only=True))
         # Let the Windows shell enforce its normal origin and consent checks.
         args = ["/SILENT", "/NORESTART", "/SP-", f"/DIR={app}", f"/HAIKESIUPDATE={os.getpid()}"]
         if minimized:
             args.append("/HAIKESIMIN=1")
-        os.startfile(str(path), "open", arguments=subprocess.list2cmdline(args), cwd=str(app))
+        with _installer_environment(temp_root):
+            os.startfile(str(path), "open", arguments=subprocess.list2cmdline(args), cwd=str(app))
 
 
 def manual_install_folder(path, release):
@@ -456,6 +466,39 @@ def schedule_install(path, release):
                             creationflags=subprocess.CREATE_NO_WINDOW, close_fds=True)
     with proc.stdin:
         proc.stdin.write(payload)
+
+
+def _installer_temp(root):
+    """Create a private, same-drive temp directory for the setup process."""
+    root = Path(root)
+    temp = root / "installer-temp"
+    temp.mkdir(exist_ok=True)
+    if (temp.resolve(strict=True) != temp or temp.is_symlink()
+            or temp.is_junction() or not safe_label(temp)):
+        raise UpdateError("安装临时目录不安全。")
+    try:
+        with tempfile.TemporaryFile(dir=temp):
+            pass
+    except OSError as exc:
+        raise UpdateError("无法创建安装临时目录。") from exc
+    return temp
+
+
+@contextmanager
+def _installer_environment(temp):
+    """Temporarily direct the installer's TEMP/TMP to the app update folder."""
+    previous = {key: os.environ.get(key) for key in ("TEMP", "TMP")}
+    value = str(Path(temp))
+    try:
+        os.environ["TEMP"] = value
+        os.environ["TMP"] = value
+        yield
+    finally:
+        for key, old in previous.items():
+            if old is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = old
 
 
 def _game_running():
@@ -508,7 +551,9 @@ def _install(request):
         verify_download(path, release)
         if _game_running():
             raise UpdateError("对局已开始，已取消安装。")
-        os.startfile(str(path), "open", cwd=str(path.parent))
+        temp_root = _installer_temp(update_root(download_only=True))
+        with _installer_environment(temp_root):
+            os.startfile(str(path), "open", cwd=str(path.parent))
     append_log(path.parents[2], "opened", number)
 
 

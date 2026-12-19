@@ -1,4 +1,5 @@
-﻿; Per-user installation. Keep AppId stable so newer releases reuse the same uninstaller.
+; Machine-wide installation. The updater redirects the installer's temporary
+; extraction directory to the app's update folder before launching it.
 #ifndef AppSource
   #error Supply AppSource from scripts/make_installer.ps1
 #endif
@@ -22,7 +23,7 @@ VersionInfoProductTextVersion={#AppVersion}
 VersionInfoDescription={#AppTitle} 安装程序
 VersionInfoProductName={#AppTitle}
 VersionInfoCompany=SCP24317628
-DefaultDirName={localappdata}\Programs\Haikesi\App
+DefaultDirName={autopf}\Haikesi
 UsePreviousAppDir=yes
 UsePreviousTasks=yes
 DisableProgramGroupPage=yes
@@ -30,7 +31,8 @@ DisableWelcomePage=no
 DisableDirPage=no
 DisableReadyPage=yes
 DisableStartupPrompt=yes
-PrivilegesRequired=lowest
+PrivilegesRequired=admin
+UseSetupLdr=yes
 AllowUNCPath=no
 AllowNetworkDrive=no
 AllowRootDirectory=no

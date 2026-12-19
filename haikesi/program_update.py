@@ -6,7 +6,7 @@ import threading
 import time
 
 from PySide6.QtCore import QTimer
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QMessageBox
 
 from . import updater
 
@@ -60,8 +60,8 @@ class ProgramUpdate:
             updater.append_log(directory, "found", release.number)
             path = updater.cached_setup(release, self.cancel)
             if path:
-                # Only a complete, revalidated download from an earlier launch
-                # can enter the install branch. Never promote a fresh download.
+                # A complete, revalidated download from an earlier launch can
+                # use the same confirmation flow as a fresh download.
                 updater.append_log(directory, "cached", release.number)
                 self.events.put(("ready", (path, release)))
                 return
@@ -74,9 +74,12 @@ class ProgramUpdate:
                     self.events.put(("progress", f"新版预下载中  {percent}%"))
                     last = percent
 
-            updater.download(release, self.cancel, progress)
+            path = updater.download(release, self.cancel, progress)
             updater.append_log(directory, "verified", release.number)
-            self.events.put(("staged", release.number))
+            # A freshly downloaded setup is ready for the same in-app
+            # confirmation as a cached one.  The user must explicitly agree
+            # before the assistant exits and starts the installer.
+            self.events.put(("ready", (path, release)))
         except Exception:
             # A failed remote check must always release the manual update action.
             updater.append_log(directory, "cancel" if self.cancel.is_set() else "failed")
@@ -96,7 +99,19 @@ class ProgramUpdate:
         self.staged = True
         self.stop()
         updater.append_log(self.controller.directory, "deferred" if deferred else "staged", number)
-        self._show("新版已就绪，下次启动安装")
+        self._show("新版已保留，稍后可在助手内继续安装")
+
+    def _confirm_install(self, release):
+        """Ask from the Qt thread and never expose the cached file path."""
+        answer = QMessageBox.question(
+            self.view,
+            "海克斯助手有新版本",
+            f"发现助手新版 {release.number}，是否重启助手安装？\n\n"
+            "安装会保留设置、缓存和收藏。正在进行的对局不会被打断。",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.Yes,
+        )
+        return answer == QMessageBox.StandardButton.Yes
 
     def startup_check(self):
         # Give a previously staged update priority over the daily data refresh.
@@ -116,9 +131,6 @@ class ProgramUpdate:
                 self.stop()
                 self._show(value)
                 return
-            if kind == "staged":
-                self.stage(value)
-                return
             if kind == "ready":
                 self.ready = value
             else:
@@ -129,9 +141,10 @@ class ProgramUpdate:
                 updater.append_log(self.controller.directory, "background")
             self._show(self.progress or ("正在后台检查新版" if self.slow else ""))
             return
-        # A slow connection or a busy startup must never cause the assistant
-        # to quit in the middle of this session, even after a game ends.
-        if (not self.startup_check() or QApplication.activeModalWidget()
+        # A slow connection or a busy session must never cause the assistant
+        # to quit in the middle of a game.  The verified file is retained and
+        # will be offered again on the next launch.
+        if (QApplication.activeModalWidget()
                 or QApplication.activePopupWidget() or updater._game_running()):
             self.stage(self.ready[1].number, deferred=True)
             return
@@ -140,6 +153,15 @@ class ProgramUpdate:
         if not idle(self.controller):
             self.stage(self.ready[1].number, deferred=True)
             return
-        self.handoff = (*self.ready, self.view.isMinimized() or not self.view.isVisible())
+        path, release = self.ready
+        if not self._confirm_install(release):
+            self.ready = None
+            self.staged = True
+            self.stop()
+            updater.append_log(self.controller.directory, "declined", release.number)
+            self._show("新版已保留，稍后可在助手内继续安装")
+            return
+        self.handoff = (path, release, self.view.isMinimized() or not self.view.isVisible())
+        self._show("正在重启助手安装…")
         self.stop()
         self.view.quit_app()

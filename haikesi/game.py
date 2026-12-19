@@ -318,7 +318,7 @@ def _opponent_roster(data, state):
                            and report_size_ok(state, len(t)) for t in teams):
         return ()
     other = [t for t in teams if not any(_same_player(_match_seat(r), mine) for r in t)]
-    if len(other) != 1 or len(other[0]) != 5:
+    if len(other) != 1 or not report_size_ok(state, len(other[0])):
         return ()
     selections = data.get("playerChampionSelections") or []
     if not isinstance(selections, list) or not all(isinstance(r, dict) for r in selections):

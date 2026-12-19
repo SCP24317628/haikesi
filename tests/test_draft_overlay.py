@@ -149,6 +149,30 @@ def test_overlay_changes_immediately_without_chat_or_real_windows(ui, monkeypatc
     assert not overlay.isVisible() and not ui.pending and not ui.worker.called and c.report_key not in ui.keys
 
 
+def test_custom_draft_rates_survive_a_quiet_lcu_poll_after_hero_lock(ui, monkeypatch):
+    c = ui.c
+    overlay = c.draft_rates
+    overlay.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
+    monkeypatch.setattr(win, "foreground_window", Mock(return_value=999))
+    monkeypatch.setattr(win, "client_rect", Mock(return_value=win.Rect(-1280, 30, 1280, 720)))
+    monkeypatch.setattr(win, "set_window_rect", Mock())
+    monkeypatch.setattr(win, "place_guide", Mock())
+    state = selection(queue_id=3270, custom_game=True)
+    c.events.game.emit(state)
+    assert overlay.isVisible() and [badge.hero for badge in overlay.badges] == ["36", "54"]
+
+    # A custom room can stop producing LCU events briefly after the first
+    # champion is locked. Rates must remain available for the next selection.
+    ui.clock.return_value += 8
+    c.tick()
+    assert overlay.isVisible() and [badge.hero for badge in overlay.badges] == ["36", "54"]
+
+    next_pick = selection(queue_id=3270, custom_game=True, hero_id="54", team=("54",),
+                          bench=("36",), game_id="demo")
+    c.events.game.emit(next_pick)
+    assert overlay.isVisible() and [badge.hero for badge in overlay.badges] == ["54", "36"]
+
+
 @pytest.mark.parametrize("ui", [True], indirect=True)
 def test_offline_profile_never_creates_a_client_overlay(ui):
     ui.c.events.game.emit(selection())

@@ -351,7 +351,7 @@ class SettingsDialog(QDialog):
         self.auto = QCheckBox("启动时自动更新英雄和强化资料（每天一次，对局中暂停）")
         self.auto.setChecked(bool(settings.get("auto_update")))
         form.addWidget(self.auto)
-        for k, title in (("auto_program_update", "启动时自动预下载助手新版，下次启动时安装"),
+        for k, title in (("auto_program_update", "启动时检查新版，确认后重启安装"),
                          ("tray", "关闭主窗口时收至托盘")):
             field = self.controls[k] = QCheckBox(title)
             field.setChecked(opts[k])
@@ -399,7 +399,7 @@ class SettingsDialog(QDialog):
         report_layout.addLayout(samples)
         report_layout.addWidget(label("按海斗综合分排名，分数不全时先比胜率，再比 KDA。少于两人有战绩时不分档。", "muted", True))
         report_layout.addWidget(label(f"{OPPONENT_KEY}　对方排名 · 所有人频道 /all", "status"))
-        report_layout.addWidget(label("仅限局内手动发送。按排名发五行，含称号、英雄名、海斗胜率和 KDA。战绩不全时不发。", "muted", True))
+        report_layout.addWidget(label("仅限局内手动发送。按实际人数逐行发送，含称号、英雄名、海斗胜率和 KDA。战绩不全时不发。", "muted", True))
         report_layout.addWidget(label(f"{COACH_KEY}　阵容教练 · 己方队聊", "status"))
         report_layout.addWidget(label("每按一次发一条。选人时建议补位和备选英雄，局内提示技能配合、进场时机和应对方法。", "muted", True))
         report_layout.addWidget(label("局内请先关闭聊天框，保持游戏在前台", "status"))

@@ -72,7 +72,7 @@ def _verified_team(state, live):
 def opponents_ready(state):
     seats = state.opponent_seats
     if not (ready(state) and isinstance(state.game_id, str) and state.game_id.isascii()
-            and state.game_id.isdecimal() and len(seats) == 5
+            and state.game_id.isdecimal() and report_size_ok(state, len(seats))
             and len({s.cell for s in seats}) == len(seats)
             and len({s.hero for s in seats}) == len(seats)
             and all(s.hero and (s.puuid or s.summoner_id) for s in seats)):
@@ -421,7 +421,7 @@ class Submission:
             return _LINE_GAP_MS
         path = "paste" if self.lease else "keyboard"
         if self.request.opponent:
-            return self._end("已尝试输入 5 行对方排名，请在所有人频道确认", path + "_attempted")
+            return self._end(f"已尝试输入 {self.index} 行对方排名，请在所有人频道确认", path + "_attempted")
         content = "1 条阵容建议" if self.request.coach else f"{self.index} 行简报"
         return self._end(f"已尝试输入 {content}，请在己方队聊确认", path + "_attempted")
 

@@ -106,6 +106,23 @@ def test_order_reuses_score_then_existing_win_rate_and_kda_rules():
         opponent_lines(HEROES, [None, *rows[1:]], 50)
 
 
+def test_custom_opponent_report_accepts_four_player_team():
+    state = game.GameState(
+        connected=True, phase="InProgress", hero_id="164",
+        team_ids=["164", "555", "83", "122"], game_id="123456",
+        queue_id=3270, is_hex=True, in_game=True, custom_game=True,
+        match_seats=tuple(game.DraftSeat(i, h, f"ally-{i}", str(100 + i))
+                           for i, h in enumerate(("164", "555", "83", "122"))),
+        opponent_seats=tuple(game.DraftSeat(i, h, f"enemy-{i}", str(200 + i))
+                             for i, h in enumerate(("25", "26", "27", "28"))),
+    )
+    assert match_chat.opponents_ready(state)
+    rows = [Stats(50, 25, 3 - i * .2) for i in range(4)]
+    text = opponent_lines([seat.hero for seat in state.opponent_seats], rows, 50)
+    assert valid_opponent_lines(text, [seat.hero for seat in state.opponent_seats])
+    assert len(text.splitlines()) == 4
+
+
 @pytest.mark.parametrize("bad", [
     "千里马 派克", "千里马 派克 | 海斗胜率100%", "千里马 派克 | KDA 1.4",
     "千里马 派克 | 海斗胜率101% | KDA 1.4", "千里马 派克 | 海斗胜率60% | KDA -1.4",

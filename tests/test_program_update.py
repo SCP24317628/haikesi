@@ -1,6 +1,7 @@
 """No real network, user folders, Windows launches or desktop interaction."""
 from contextlib import nullcontext
 import hashlib
+import os
 from pathlib import Path
 from types import SimpleNamespace
 import threading
@@ -21,6 +22,8 @@ def checker(tmp_path, monkeypatch):
     monkeypatch.setattr(auto, "QTimer", Mock())
     monkeypatch.setattr(auto, "QApplication", SimpleNamespace(
         activeModalWidget=lambda: None, activePopupWidget=lambda: None))
+    monkeypatch.setattr(auto.QMessageBox, "question",
+                        Mock(return_value=auto.QMessageBox.StandardButton.No))
     monkeypatch.setattr(up, "_game_running", lambda: False)
     monkeypatch.setattr(up, "check_latest", Mock(return_value=NEW))
     monkeypatch.setattr(up, "cached_setup", Mock(return_value=None))
@@ -68,6 +71,7 @@ def test_two_launches_check_twice_download_once_restart_once(checker):
     up.check_latest.assert_called_once()
     up.cached_setup.return_value = c.directory / up.SETUP
     second = auto.ProgramUpdate(c)
+    auto.QMessageBox.question.return_value = auto.QMessageBox.StandardButton.Yes
     second.start()
     poll_until(second, lambda: second.handoff)
     second.poll()
@@ -75,6 +79,26 @@ def test_two_launches_check_twice_download_once_restart_once(checker):
     assert up.check_latest.call_count == 2
     up.download.assert_called_once()
     c.view.quit_app.assert_called_once()
+
+
+def test_fresh_download_asks_before_exit_and_reject_keeps_no_path(checker):
+    checker.start()
+    poll_until(checker, lambda: auto.QMessageBox.question.called)
+    assert not checker.handoff and not checker.active
+    assert not checker.controller.view.quit_app.called
+    prompt = auto.QMessageBox.question.call_args.args
+    assert prompt[1] == "海克斯助手有新版本"
+    assert NEW.number in prompt[2] and "重启助手安装" in prompt[2]
+    assert str(checker.controller.directory) not in checker.view.program_status.setText.call_args.args
+    assert "稍后" in checker.view.program_status.setText.call_args.args[0]
+
+
+def test_fresh_download_confirmation_sets_handoff_and_quits(checker):
+    auto.QMessageBox.question.return_value = auto.QMessageBox.StandardButton.Yes
+    checker.start()
+    poll_until(checker, lambda: checker.handoff)
+    assert checker.handoff == (checker.controller.directory / up.SETUP, NEW, True)
+    checker.controller.view.quit_app.assert_called_once()
 
 
 @pytest.mark.parametrize("busy", ["late", "modal", "stale", "data", "running"])
@@ -157,7 +181,11 @@ def test_install_path_cache_and_integrity_at_handoff(tmp_path, monkeypatch, leve
     monkeypatch.setattr(up, "_game_running", lambda: False)
     monkeypatch.setattr(up, "_stream", lambda _: [BODY])
     shell = Mock()
+    environment = {}
+    shell.side_effect = lambda *args, **kwargs: environment.update(
+        {key: os.environ.get(key) for key in ("TEMP", "TMP")})
     monkeypatch.setattr(up.os, "startfile", shell, raising=False)
+    old_environment = {key: os.environ.get(key) for key in ("TEMP", "TMP")}
     path = up.download(NEW, None, lambda *_: None)
     assert path.parent.parent == app / "update"
     assert up.cached_setup(NEW, None) == path
@@ -166,6 +194,9 @@ def test_install_path_cache_and_integrity_at_handoff(tmp_path, monkeypatch, leve
     assert Path(args[0]) == path and args[1] == "open"
     assert f'"/DIR={app}"' in kw["arguments"] and "/HAIKESIMIN=1" in kw["arguments"]
     assert "/NORESTART" in kw["arguments"] and "/SILENT" in kw["arguments"]
+    assert Path(environment["TEMP"]) == app / "update" / "installer-temp"
+    assert Path(environment["TMP"]) == app / "update" / "installer-temp"
+    assert {key: os.environ.get(key) for key in ("TEMP", "TMP")} == old_environment
     monkeypatch.setattr(up, "_game_running", lambda: True)
     with pytest.raises(up.UpdateError):
         up.launch_upgrade(path, NEW, False)
