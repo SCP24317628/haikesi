@@ -45,6 +45,38 @@ def test_six_bench_five_players_one_verified_room(red, store, flow, mode):
     assert all(label in result.text for label in ("千里马", "上等马", "中等马", "下等马", "纯牛马"))
 
 
+@pytest.mark.parametrize("count", [1, 3, 5])
+def test_custom_client_poll_supports_one_three_and_five_players(red, store, count):
+    red.lobby.update(queueId=3270, isCustomGame=True)
+    red.lobby["myTeam"] = red.lobby["myTeam"][:count]
+    red.lobby["benchChampions"] = [{"championId": i} for i in (711, 523, 32)]
+    state = red.client.poll()
+    badges = draft_rates(state, store.hero_rank())
+    assert state.is_hex and state.custom_game and len(state.team_ids) == count
+    assert [badge.hero for badge in badges] == [*state.team_ids, "711", "523", "32"]
+
+
+def test_custom_client_poll_accepts_a_temporarily_missing_queue(red, store):
+    red.lobby.update(queueId=None, isCustomGame=True)
+    red.lobby["myTeam"] = red.lobby["myTeam"][:3]
+    red.lobby["benchChampions"] = [{"championId": i} for i in (711, 523, 32)]
+    state = red.client.poll()
+    badges = draft_rates(state, store.hero_rank())
+    assert state.is_hex and state.custom_game and state.queue_id is None
+    assert len(badges) == 6
+
+
+def test_match_client_poll_can_drop_queue_without_reclassifying_the_room(red, store):
+    red.lobby["queueId"] = 2400
+    first = red.client.poll()
+    assert len(draft_rates(first, store.hero_rank())) == 11
+    red.lobby.pop("queueId")
+    delayed = red.client.poll()
+    assert delayed.game_id == first.game_id and delayed.queue_id is None
+    assert delayed.draft_slots is not None
+    # The controller keeps the first snapshot visible during this state gap.
+
+
 @pytest.mark.parametrize("reason", ["expired", "future", "spectator", "other_queue", "custom",
                                     "missing_timer", "ambiguous", "other_room", "different_local"])
 def test_conflicting_gameflow_requires_independent_active_room(red, store, reason):

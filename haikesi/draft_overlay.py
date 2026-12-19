@@ -27,9 +27,15 @@ class RateBadge:
 
 
 def draft_rates(state, ranks, *, manual=False):
-    """Use slot order, never a sorted hero list or a player's history."""
+    """Use the confirmed current room, never a sorted hero list or a player's history.
+
+    Matchmade and custom rooms share this path.  A custom room can briefly have
+    no queue id while LCU is filling the session fields, so its explicit custom
+    marker is enough once champion slots have been received.  The controller
+    retains the last valid room snapshot across that short gap.
+    """
     if (not state.connected or state.phase != "ChampSelect" or state.in_game or not state.draft_slots
-            or not ((state.is_hex and state.queue_id in HEX_QUEUES) or (manual and state.queue_id is None))):
+            or not _room_is_eligible(state, manual=manual)):
         return ()
 
     def rate(hero):
@@ -48,6 +54,21 @@ def draft_rates(state, ranks, *, manual=False):
         if hero and hero not in slots.team:
             badges.append(RateBadge(hero, rate(hero), 349 + i * (176 / 3), 53, True))
     return tuple(badges)
+
+
+def _room_is_eligible(state, *, manual=False):
+    """Return whether LCU has identified a live champion-select room.
+
+    The queue id is useful evidence, but it is not the room identity.  Custom
+    rooms and a few client builds leave it empty for one or more polls.  Their
+    explicit custom marker plus champion slots is sufficient for display.  A
+    manual preview remains the only way to show a queue-less non-custom state.
+    """
+    if state.custom_game and state.queue_id in (None, *HEX_QUEUES):
+        return True
+    if state.is_hex and state.queue_id in HEX_QUEUES:
+        return True
+    return bool(manual and state.queue_id is None)
 
 
 def draw_rates(painter, badges, width, height):
@@ -91,8 +112,8 @@ class DraftRateOverlay(QWidget):
         self.target = None
         self._placed = 0.
 
-    def sync(self, state, ranks, *, manual=False):
-        badges = draft_rates(state, ranks, manual=manual)
+    def sync(self, state, ranks, *, manual=False, badges=None):
+        badges = tuple(draft_rates(state, ranks, manual=manual) if badges is None else badges)
         hwnd = win.find_client_window() if badges else None
         rect = win.client_rect(hwnd) if hwnd and win.foreground_window() == hwnd else None
         # Ignore the client's auxiliary windows, minimized views and popups.

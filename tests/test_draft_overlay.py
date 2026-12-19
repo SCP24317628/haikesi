@@ -73,6 +73,22 @@ def test_no_labels_for_other_or_uncertain_states(changes, ranks):
         assert not draft_rates(selection(**changes), ranks, manual=True)
 
 
+@pytest.mark.parametrize("count", [1, 3, 5])
+def test_custom_rooms_show_rates_for_every_confirmed_team_size(count, ranks):
+    team = tuple(("36", "54", "51", "115", "17")[:count])
+    state = selection(team=team, bench=("164",), queue_id=3270, custom_game=True)
+    badges = draft_rates(state, ranks)
+    assert [badge.hero for badge in badges] == [*team, "164"]
+    assert all(badge.rate.endswith("%") for badge in badges)
+
+
+def test_custom_room_with_transiently_missing_queue_keeps_rates(ranks):
+    state = selection(team=("36", "54", "51"), bench=("164",), queue_id=None,
+                      is_hex=True, custom_game=True)
+    badges = draft_rates(state, ranks)
+    assert [badge.hero for badge in badges] == ["36", "54", "51", "164"]
+
+
 @pytest.mark.parametrize("value", [None, True, "52", -1, 100, float("nan")])
 def test_missing_or_invalid_rate_has_no_fabricated_number(value):
     badges = draft_rates(selection(), {"36": {"win": value}})
@@ -140,13 +156,46 @@ def test_overlay_changes_immediately_without_chat_or_real_windows(ui, monkeypatc
         setattr(c, attribute, False)
         c.tick()
         assert overlay.isVisible()
+    # A quiet LCU poll in the same room must not blank the current rates.
     ui.clock.return_value += 2.1
     c.tick()
-    assert not overlay.isVisible()
+    assert overlay.isVisible() and overlay.badges
+    # A new room with no confirmed slots clears the previous snapshot.
+    c.events.game.emit(replace(selection(), game_id="101", draft_room="new-room",
+                               queue_id=None, is_hex=False, draft_slots=None))
+    c.tick()
+    assert not overlay.isVisible() and not overlay.badges
     c.events.game.emit(selection())
     assert overlay.isVisible()
     c.events.game.emit(selection(phase="GameStart", in_game=True))
     assert not overlay.isVisible() and not ui.pending and not ui.worker.called and c.report_key not in ui.keys
+
+
+def test_overlay_survives_queue_gap_and_short_reconnect_in_same_room(ui, monkeypatch):
+    c = ui.c
+    overlay = c.draft_rates
+    overlay.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
+    monkeypatch.setattr(win, "foreground_window", Mock(return_value=999))
+    monkeypatch.setattr(win, "client_rect", Mock(return_value=win.Rect(0, 0, 1280, 720)))
+    monkeypatch.setattr(win, "set_window_rect", Mock())
+    monkeypatch.setattr(win, "place_guide", Mock())
+    first = selection()
+    c.events.game.emit(first)
+    assert overlay.isVisible() and len(overlay.badges) == 2
+
+    # The active room remains identified by the game and chat room even when
+    # the queue and current slot fields disappear for one poll.
+    delayed = replace(first, queue_id=None, is_hex=False, draft_slots=None)
+    c.events.game.emit(delayed)
+    assert overlay.isVisible() and len(overlay.badges) == 2
+
+    # A short disconnect with no identifiers still keeps the last same-room
+    # snapshot.  A later confirmed room change is cleared by the controller.
+    c.events.game.emit(GameState(connected=False, phase="ChampSelect"))
+    assert overlay.isVisible() and len(overlay.badges) == 2
+    c.events.game.emit(replace(first, game_id="101", draft_room="other-room",
+                               queue_id=None, is_hex=False, draft_slots=None))
+    assert not overlay.isVisible() and not overlay.badges
 
 
 def test_custom_draft_rates_survive_a_quiet_lcu_poll_after_hero_lock(ui, monkeypatch):

@@ -1256,8 +1256,30 @@ class GameClient:
                 selection = self._get("/lol-champ-select/v1/session")
                 if not isinstance(selection, dict) or not isinstance(selection.get("myTeam", []), list):
                     raise _LCUError("选人状态格式异常")
+                selection_queue_id = _queue_id(selection.get("queueId"))
+                # In custom rooms the gameflow summary can still describe the
+                # previous room.  A bounded custom roster with the Hextech
+                # queue marker is authoritative for the current selection.
+                selection_custom_room = bool(
+                    selection.get("isCustomGame") is True
+                    and _queue_id(selection.get("queueId")) in (None, 3270)
+                    and selection.get("benchEnabled") is True
+                    and 1 <= len(selection["myTeam"]) <= 5
+                )
+                if selection_custom_room:
+                    queue_id = selection_queue_id
+                    if _match_id(selection):
+                        game_id = _match_id(selection)
                 if queue_id is None:
-                    queue_id = _queue_id(selection.get("queueId"))
+                    queue_id = selection_queue_id
+                if (not selection_custom_room and selection_queue_id is None
+                        and self._last.phase == "ChampSelect" and self._last.game_id
+                        and (not _draft_room(selection) or not self._last.draft_room
+                             or _draft_room(selection) == self._last.draft_room)):
+                    # Keep the active draft identity while LCU omits both
+                    # queue fields for a poll.  A room/game change clears the
+                    # controller snapshot separately.
+                    game_id = self._last.game_id
                 if not _match_id(game_data) and _match_id(selection):
                     game_id = _match_id(selection)
                 # A dated, active five-player selection owns its own room.
@@ -1308,9 +1330,16 @@ class GameClient:
             else:
                 hero_id, team_ids = None, []
                 self._local_summoner = None
+            # A custom champion-select can expose an empty queue id for a few
+            # polls.  The explicit custom marker and the bounded champion
+            # roster are enough to classify that room as Hextech without
+            # borrowing state from another queue.
+            custom_draft_candidate = selection_custom_room if phase == "ChampSelect" else False
             result = GameState(True, phase, hero_id, team_ids, game_id, queue_id,
-                               queue_id in HEX_QUEUES, phase in IN_GAME_PHASES,
-                               self._connection.root, "", bench_ids, custom_game=custom_game)
+                               queue_id in HEX_QUEUES or custom_draft_candidate,
+                               phase in IN_GAME_PHASES,
+                               self._connection.root, "", bench_ids,
+                               custom_game=custom_game or custom_draft_candidate)
             confirmed_queue = (result.is_hex and isinstance(queue, dict)
                                and _queue_compatible(queue.get("id"), queue_id)
                                and _queue_compatible(game_data.get("queueId"), queue_id))
@@ -1325,8 +1354,9 @@ class GameClient:
                       or (not session.get("isCustomGame") and _current_draft(selection, game_data, display_only=True))):
                     result.draft_slots = DraftSlots.from_selection(selection)
                 if result.is_hex and selection.get("isSpectating") is not True:
-                    result.custom_game = (confirmed_queue and matches and queue_id == 3270
-                                          and selection.get("isCustomGame") is True)
+                    result.custom_game = result.custom_game or (
+                        confirmed_queue and matches and queue_id == 3270
+                        and selection.get("isCustomGame") is True)
                     result.draft_room = _draft_room(selection)
                     if confirmed_queue and matches:
                         seats = _draft_seats(selection, result)

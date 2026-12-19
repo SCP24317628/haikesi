@@ -74,7 +74,9 @@ class Fake:
         if path == "/lol-gameflow/v1/gameflow-phase":
             data = self.phase
         elif path == "/lol-gameflow/v1/session":
-            data = {"gameData": dict(gameId=self.game_id, queue={"id": 2400})}
+            data = {"gameData": dict(gameId=self.game_id,
+                                      queue={"id": self.lobby.get("queueId")} if self.lobby.get("queueId") is not None else {},
+                                      queueId=self.lobby.get("queueId"))}
         elif path == "/lol-champ-select/v1/session":
             data = self.lobby
         elif path == "/lol-chat/v1/conversations":

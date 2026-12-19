@@ -19,7 +19,7 @@ from .companion import Companion
 from . import draft_chat, match_chat
 from .report_flow import DraftIntent, match_key
 from .report_status import ReportStatus
-from .draft_overlay import DraftRateOverlay
+from .draft_overlay import DraftRateOverlay, draft_rates
 from .tab_panel import TabPanel
 from .rounds import RoundTracker
 from .maintenance import CAPTURE, MaintenanceDialog
@@ -461,6 +461,13 @@ class Controller(QObject):
         self.cards = [CardOverlay(i) for i in range(4)]
         self.draft_rates = DraftRateOverlay() if pure_mode and not offline else None
         self.draft_received_at = None
+        # Last confirmed champion-select snapshot.  LCU can briefly omit a
+        # queue or disconnect while the same room remains on screen.  Keeping
+        # this cache keyed by room/game identity prevents a blank frame without
+        # allowing data from an older room to leak into the new one.
+        self._draft_rate_state = None
+        self._draft_rate_badges = ()
+        self._draft_rate_identity = None
         self.shop_overlay = ShopOverlay(pure_mode=pure_mode)
         self.destiny_hint = ShopOverlay(pure_mode=True, hint=True) if pure_mode else None
         self.destiny_click = DestinyClick()
@@ -1015,21 +1022,58 @@ class Controller(QObject):
             self.restore_job = None
             self.report_status.record("restored_or_replaced" if clipboard_used else "keys_released")
 
+    @staticmethod
+    def _draft_rate_room_key(state):
+        if state is None:
+            return None
+        return (str(state.game_id or ""), str(state.draft_room or state.draft_flow_id or ""))
+
+    @staticmethod
+    def _same_draft_rate_room(left, right):
+        """Treat missing transient identifiers as unknown, never as a change."""
+        if not left or not right:
+            return True
+        return all(not a or not b or a == b for a, b in zip(left, right))
+
+    def _clear_draft_rate_cache_if_changed(self, state):
+        current = self._draft_rate_room_key(state)
+        if (self._draft_rate_identity and current and
+                not self._same_draft_rate_room(self._draft_rate_identity, current)):
+            self._draft_rate_state = None
+            self._draft_rate_badges = ()
+            self._draft_rate_identity = None
+
     def sync_draft_rates(self):
-        # The visual layer is independent of report permissions, room and team size.
-        # Keep the last verified state briefly while the client is quiet. Custom
-        # rooms can pause LCU updates after a hero is locked, so only those
-        # confirmed rooms keep the overlay beyond the normal freshness window.
+        # The visual layer is independent of report permissions, room and team
+        # size.  Use a current valid snapshot when available, then retain that
+        # same-room snapshot while LCU fills a queue field or reconnects.
         if self.draft_rates is None:
             return
-        if (self.paused or self.overlays_hidden or self.stop.is_set()
-                or self.draft_received_at is None
-                or (time.monotonic() - self.draft_received_at > 2 and not self.state.custom_game)
-                or (self.observed_state is not None and self.observed_state is not self.state)):
+        if self.paused or self.overlays_hidden or self.stop.is_set():
             self.draft_rates.hide()
             return
-        self.draft_rates.sync(self.state, self.companion.draft.ranks,
-                              manual=bool(self.settings.get("manual_mode")))
+        current = self.observed_state or self.state
+        self._clear_draft_rate_cache_if_changed(current)
+        if current.phase != "ChampSelect" or current.in_game:
+            self.draft_rates.hide()
+            return
+        ranks = self.companion.draft.ranks
+        manual = bool(self.settings.get("manual_mode"))
+        badges = draft_rates(current, ranks, manual=manual)
+        if badges:
+            self._draft_rate_state = current
+            self._draft_rate_badges = tuple(badges)
+            self._draft_rate_identity = self._draft_rate_room_key(current)
+            self.draft_rates.sync(current, ranks, manual=manual, badges=badges)
+            return
+        cached = (self._draft_rate_state is not None and bool(self._draft_rate_badges)
+                  and self._same_draft_rate_room(self._draft_rate_identity,
+                                                 self._draft_rate_room_key(current)))
+        if cached:
+            self.draft_rates.sync(self._draft_rate_state, ranks, manual=manual,
+                                  badges=self._draft_rate_badges)
+        else:
+            self.draft_rates.hide()
 
     def send_draft_report(self, *, hotkey=False, coach=False):
         """Only the stats binding can create a same-game fallback intent."""
@@ -1217,6 +1261,9 @@ class Controller(QObject):
                 return
             previous = self.state
             self.state = state
+        clear_rate_cache = getattr(self, "_clear_draft_rate_cache_if_changed", None)
+        if clear_rate_cache:
+            clear_rate_cache(state)
         changed_match = (previous.game_id, previous.game_root) != (state.game_id, state.game_root)
         if changed_match or state.phase not in SHOP_PHASES or state.hero_id:
             self.manual_shop_pick = None
