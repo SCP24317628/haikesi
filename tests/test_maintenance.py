@@ -603,11 +603,11 @@ def run_ui(directory):
             assert d._browser and d.action.text() == "浏览器下载"
             ui.QDesktopServices.openUrl.return_value = False
             d.action.click()
-            assert RELEASE.url in d.status.text() and not quit_cb.called
+            assert RELEASE.download_url in d.status.text() and not quit_cb.called
             ui.QDesktopServices.openUrl.return_value = True
             d.action.click()
             url, = ui.QDesktopServices.openUrl.call_args.args
-            assert url.toString() == RELEASE.url and not d._browser and not quit_cb.called
+            assert url.toString() == RELEASE.download_url and not d._browser and not quit_cb.called
         assert d.action.text() == "检查新版"
     up.download = download
     d.action.click()

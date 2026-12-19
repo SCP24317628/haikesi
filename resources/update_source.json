@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "enabled": false,
-  "asset_url_template": "",
-  "provider": "腾讯云 COS + CDN"
+  "enabled": true,
+  "asset_url_template": "https://haikesi-release-1566466014.cos.ap-guangzhou.myqcloud.com/haikesi/v{version}/Haikesi-Setup.exe",
+  "provider": "腾讯云 COS 直连（GitHub 回退）"
 }

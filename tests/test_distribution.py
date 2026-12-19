@@ -19,10 +19,12 @@ def _mirror(tmp_path, monkeypatch, enabled=True, template="https://download.exam
     return root
 
 
-def test_mirror_is_disabled_in_the_source_tree_by_default():
-    assert not up.mirror_url("4.3.6")
-    assert up.Release("4.3.7", 1, "a" * 64).download_url == up.Release(
-        "4.3.7", 1, "a" * 64).url
+def test_packaged_mirror_is_enabled_for_the_current_release():
+    assert up.mirror_url("4.3.9") == (
+        "https://haikesi-release-1566466014.cos.ap-guangzhou.myqcloud.com/"
+        "haikesi/v4.3.9/Haikesi-Setup.exe"
+    )
+    assert up.Release("4.3.9", 1, "a" * 64).download_url == up.mirror_url("4.3.9")
 
 
 def test_enabled_mirror_is_used_only_for_exact_versioned_asset(tmp_path, monkeypatch):

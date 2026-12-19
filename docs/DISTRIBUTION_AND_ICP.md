@@ -8,7 +8,7 @@
 - 客户端先向 GitHub 校验正式版本，下载时优先使用随包配置的 CDN 地址，CDN 不可用时自动回退 GitHub。
 - 每次下载仍校验版本、文件大小、SHA-256 和 Windows 安装包版本资源。
 
-当前仓库里的 `resources/update_source.json` 默认关闭镜像，域名和 COS 桶就绪后再写入正式 HTTPS 地址。
+当前版本将广州 COS 直连地址作为优先下载源，GitHub Release 作为自动回退源。安装包仍会校验版本、大小、SHA-256 和 Windows 文件版本。
 
 ## 你需要在腾讯云完成
 
