@@ -29,7 +29,7 @@ from pathlib import Path
 import numpy as np
 
 from .local import Settings, atomic_write_text, feature
-from .matcher import NameMatcher
+from .matcher import NameMatcher, normalize
 from .ocr import OCR, TextLine
 from .window import Rect
 
@@ -40,6 +40,10 @@ BAND = (0.12, 0.10, 0.88, 0.85)  # x0, y0, x1, y1
 DETECT_MAX_W = 1600               # 检测前把区域缩到这个宽度以内（4K 下约缩一半）
 REC_HEIGHT = 48                   # 识别前把标题块缩放到这个高度
 MISSING_RECHECK_S = .30           # 已定位卡组中缺失的列单独重试，不能等整组维护周期
+# 「邦！」这类单字强化去掉标点后只剩一个字，RapidOCR 在卡片边框、发光效果
+# 和感叹号干扰下的置信度常落在 .72-.80。只放宽“字典精确命中”的单字，
+# 不放宽模糊匹配，避免把任意低质量 OCR 结果当成强化。
+SHORT_EXACT_CONF = .72
 # 1.3.1 整块扫描只看标题所在的这一段高度（相对窗口）。游戏界面按高度缩放，标题在 0.39–0.43 H
 # （DEFAULT_BOXES，四选一同高）；本机校准过的位置不在这段里就往外放宽。以前看 0.10–0.85 H，
 # 检测一半时间花在给技能栏、血条、聊天框这些字认字上。云控 features.full_scan_narrow=false 退回
@@ -213,6 +217,25 @@ def _tight_title(crop: np.ndarray) -> np.ndarray | None:
     if focused.shape[:2] == crop.shape[:2]:
         return None
     return _resize(focused, REC_HEIGHT / focused.shape[0])
+
+
+def _title_confident(matcher: NameMatcher, text: str, confidence: float,
+                     minimum: float = .80) -> bool:
+    """Apply the normal OCR threshold with a narrow exception for exact one-char names.
+
+    Tencent's current dictionary contains the gold augment ``邦！``. OCR often returns
+    ``邦`` or ``邦!`` with a score below the normal .80 cutoff, even though the
+    normalized title is an exact dictionary hit. A one-character fuzzy match is never
+    accepted here. This helper is shared by full scans and calibrated strip reads so
+    the same card is not accepted in one path and rejected in the other.
+    """
+    if not math.isfinite(confidence):
+        return False
+    if confidence >= minimum:
+        return True
+    return (confidence >= SHORT_EXACT_CONF
+            and len(normalize(text)) == 1
+            and matcher.exact(text) is not None)
 
 
 def fingerprint(img: np.ndarray) -> np.ndarray:
@@ -728,9 +751,9 @@ class AugmentDetector:
         self.cost["full_lines"] += len(lines)
         hits: list[tuple[TextLine, str, float]] = []
         for ln in lines:
-            if not math.isfinite(ln.score) or ln.score < .80:
-                continue
             aid, sc = self.matcher.match(ln.text)
+            if not aid or not _title_confident(self.matcher, ln.text, ln.score):
+                continue
             if aid:
                 bx = tuple(int(v / scale) for v in ln.box)
                 hits.append((TextLine(ln.text, ln.score, (bx[0] + x0, bx[1] + y0, bx[2] + x0, bx[3] + y0)), aid, sc))
@@ -1214,7 +1237,7 @@ class AugmentDetector:
                 scale = REC_HEIGHT / max(1, crop.shape[0])
                 txt, conf = self.ocr.recognize(_resize(crop, scale))
                 aid, sc = self.matcher.match(txt)
-                if not math.isfinite(conf) or conf < .80:
+                if not _title_confident(self.matcher, txt, conf):
                     aid = None
                 if not aid:
                     self.cost["name_reject"] += 1
@@ -1267,7 +1290,8 @@ class AugmentDetector:
                 text, confidence = self.ocr.recognize(focused)
                 self.cost["strip_ocr"] += 1
                 hit = self.matcher.exact(text)
-                if hit and hit not in known and math.isfinite(confidence) and confidence >= .85:
+                if (hit and hit not in known
+                        and _title_confident(self.matcher, text, confidence, minimum=.85)):
                     slots[i], texts[i], scores[i] = hit, text, 100.0
                     cells[i].update(aid=hit, text=text, conf=confidence, score=100.0)
                     known.add(hit)

@@ -8,7 +8,7 @@ import pytest
 
 from haikesi.recognition import FrameContext, ResultGate, VisualGuard, RecognitionEngine
 from haikesi.vision.capture import mask_drawn
-from haikesi.vision.detector import AugmentDetector, Calibration, Offer
+from haikesi.vision.detector import AugmentDetector, Calibration, Offer, _title_confident
 from haikesi.vision.matcher import NameMatcher
 from haikesi.vision.ocr import OCR
 from haikesi.vision.window import Rect
@@ -152,6 +152,31 @@ def test_low_confidence_exact_name_cannot_publish():
     window = Rect(0, 0, 1920, 1080)
     region = detector.strip_rect(window)
     assert detector.check_strip(np.full((region.height, region.width, 3), 150, np.uint8), window) is None
+
+
+@pytest.mark.parametrize("text,confidence,expected", [
+    ("邦！", .78, True),   # short exact title, normal OCR confidence is often below .80
+    ("邦!", .72, True),    # punctuation is normalized before the exact lookup
+    ("邦！", .719, False),
+    ("邦x", .78, False),   # one-character exception never enables fuzzy matching
+    ("秘术冲拳", .79, False),
+])
+def test_short_exact_title_has_narrow_confidence_exception(text, confidence, expected):
+    matcher = NameMatcher({"2111": "邦！", "a": "秘术冲拳"})
+    assert _title_confident(matcher, text, confidence) is expected
+
+
+def test_bang_augment_is_published_from_calibrated_strip_at_lower_confidence():
+    from unittest.mock import Mock
+    ocr = Mock()
+    ocr.recognize.side_effect = [("秘术冲拳", .99), ("珠光护手", .99), ("邦！", .78)]
+    detector = AugmentDetector(NameMatcher({"a": "秘术冲拳", "b": "珠光护手", "2111": "邦！"}), ocr=ocr)
+    detector.ensure_calibration(2560, 1440)
+    window = Rect(0, 0, 2560, 1440)
+    region = detector.strip_rect(window)
+    strip = np.full((region.height, region.width, 3), 25, np.uint8)
+    offer = detector.check_strip(strip, window)
+    assert offer is not None and offer.slots == ["a", "b", "2111"]
 
 
 def test_incomplete_still_strip_retries_only_missing_title_then_confirms(monkeypatch):

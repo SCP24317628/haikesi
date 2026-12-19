@@ -103,10 +103,11 @@ def chat_line(state, rows, store, limit):
     return body
 
 
-def _one_history(client, seat, queue_id, limit, active, *, opponent=False):
+def _one_history(client, seat, queue_id, limit, active, *, opponent=False, return_status=False):
     if not (seat.puuid or seat.summoner_id):
-        return None
+        return (None, "missing") if return_status else None
     games = []
+    status = "empty"
     try:
         history = client.opponent_history if opponent else client.draft_history
         for account, page in history(seat, active):
@@ -116,14 +117,19 @@ def _one_history(client, seat, queue_id, limit, active, *, opponent=False):
                 result = summarize(games, puuid=account, summoner_id=seat.summoner_id,
                                    queue_id=queue_id, limit=limit)
                 if result and result.games == limit:
-                    return result
+                    return (result, "ok") if return_status else result
+        status = "empty"
     except _LCUError:
         # Preserve verified pages when a later page is unavailable.
-        pass
+        status = "unavailable"
     if not games:
-        return None
-    return summarize(games, puuid=account, summoner_id=seat.summoner_id,
-                     queue_id=queue_id, limit=limit)
+        result = None
+    else:
+        result = summarize(games, puuid=account, summoner_id=seat.summoner_id,
+                           queue_id=queue_id, limit=limit)
+        if result:
+            status = "ok"
+    return (result, status) if return_status else result
 
 
 def send_coach(initial, store, active, *, client_factory=GameClient):

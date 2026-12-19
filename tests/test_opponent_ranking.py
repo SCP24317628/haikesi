@@ -65,6 +65,76 @@ def test_poll_only_binds_visible_other_team_during_play(lobby, swap, use_selecti
     assert client._read.call_count == 1
 
 
+def test_same_game_rosters_survive_a_short_client_field_gap(lobby):
+    """A transient GameStart/Reconnect blank must not turn F7 into 0/5."""
+    client, data = lobby.client, lobby.data
+    initial = client.poll()
+    assert len(initial.match_seats) == len(initial.opponent_seats) == 5
+    saved = {key: data[key] for key in ("teamOne", "teamTwo", "playerChampionSelections")
+             if key in data}
+    # The real client briefly returns only game identity while rebuilding the
+    # gameflow object. The same game ID is the proof that this is not a new
+    # match, so the previously confirmed roster remains usable.
+    data.clear()
+    data.update(gameId=99, queueId=2400)
+    delayed = client.poll()
+    assert delayed.match_seats == initial.match_seats
+    assert delayed.opponent_seats == initial.opponent_seats
+    assert match_chat.opponents_ready(delayed)
+    data.update(saved)
+
+
+def test_opponent_snapshot_is_cleared_when_game_id_changes(lobby):
+    client, data = lobby.client, lobby.data
+    initial = client.poll()
+    assert initial.opponent_seats
+    data["gameId"] = 100
+    data.pop("teamOne")
+    data.pop("teamTwo")
+    changed = client.poll()
+    assert not changed.match_seats and not changed.opponent_seats
+
+
+def test_opponent_snapshot_is_not_reused_after_explicit_privacy_change(lobby):
+    client, data = lobby.client, lobby.data
+    initial = client.poll()
+    assert initial.opponent_seats
+    data["teamOne"][0]["isAnonymous"] = True
+    changed = client.poll()
+    assert not changed.opponent_seats
+
+
+def test_empty_history_page_retries_before_reporting_zero_of_five(tmp_path, monkeypatch):
+    from haikesi.data import DataStore
+    from haikesi.runtime import resources
+
+    store = DataStore(resources() / "tencent", tmp_path, client=object())
+    allies = tuple(game.DraftSeat(i, hero, f"ally-{i}", str(100 + i))
+                   for i, hero in enumerate(HEROES))
+    enemies = tuple(game.DraftSeat(i + 10, hero, f"enemy-{i}", str(200 + i))
+                    for i, hero in enumerate(HEROES))
+    state = game.GameState(connected=True, phase="InProgress", hero_id=HEROES[0],
+                           team_ids=list(HEROES), game_id="123456", queue_id=2400,
+                           is_hex=True, in_game=True, match_seats=allies,
+                           opponent_seats=enemies)
+    monkeypatch.setattr(match_chat.LiveReader, "read", lambda self, hero: {
+        "allies": list(HEROES[1:]), "enemies": list(HEROES)})
+    calls = {}
+
+    def history(client, seat, queue_id, limit, active, *, opponent=False, return_status=False):
+        key = seat.summoner_id
+        calls[key] = calls.get(key, 0) + 1
+        if key == "200" and calls[key] == 1 and return_status:
+            return None, "empty"
+        result = Stats(limit, limit // 2, 2.5)
+        return (result, "ok") if return_status else result
+
+    monkeypatch.setattr(match_chat, "_one_history", history)
+    result = match_chat.prepare_opponents(state, store, 50, object(), lambda: True)
+    assert result.status == "" and result.valid_count == 5
+    assert calls["200"] == 2 and all(calls[str(200 + i)] == 1 for i in range(1, 5))
+
+
 @pytest.mark.parametrize("problem", ["hidden", "missing", "duplicate", "conflict", "bot", "spectator", "masked"])
 def test_incomplete_opponents_do_not_break_allied_report(lobby, problem):
     data = lobby.data

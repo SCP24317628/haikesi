@@ -7,7 +7,7 @@ from ctypes import wintypes
 from dataclasses import dataclass
 import struct
 import sys
-from time import monotonic
+from time import monotonic, sleep
 
 from .capture_status import inspect_target
 from .draft_chat import HISTORY_QUEUE, Result, SAMPLES, _one_history
@@ -100,9 +100,34 @@ def prepare_opponents(state, store, limit, client, active):
     if not verified() or not active():
         return Result(NO_OPPONENTS)
     with concurrent.futures.ThreadPoolExecutor(max_workers=5, thread_name_prefix="match-history") as pool:
-        jobs = [pool.submit(_one_history, client, seat, HISTORY_QUEUE, limit, active, opponent=True)
+        jobs = [pool.submit(_one_history, client, seat, HISTORY_QUEUE, limit, active,
+                            opponent=True, return_status=True)
                 for seat in state.opponent_seats]
-        rows = [job.result() for job in jobs]
+        checked = []
+        for job in jobs:
+            value = job.result()
+            # Keep compatibility with the small test/fallback clients that
+            # return Stats directly instead of the status pair.
+            if isinstance(value, tuple) and len(value) == 2 and isinstance(value[1], str):
+                checked.append(value)
+            else:
+                checked.append((value, "ok" if value else "empty"))
+        rows = [value for value, _ in checked]
+        # The match-history service can expose an empty first page while the
+        # current room is still being indexed. Retry only that benign empty
+        # response once. Permission, privacy and transport failures remain a
+        # hard failure and are never turned into guessed rankings.
+        retry = [index for index, (value, status) in enumerate(checked)
+                 if value is None and status == "empty"]
+        if retry and active():
+            sleep(.2)
+            with concurrent.futures.ThreadPoolExecutor(max_workers=len(retry),
+                                                       thread_name_prefix="match-history-retry") as pool:
+                jobs = {index: pool.submit(_one_history, client, state.opponent_seats[index],
+                                           HISTORY_QUEUE, limit, active, opponent=True)
+                        for index in retry}
+                for index, job in jobs.items():
+                    rows[index] = job.result()
     if not active() or not verified() or not active():
         return Result(STALE)
     if not all(rows):
