@@ -44,8 +44,14 @@ def opponent_lines(hero_ids, rows, limit):
     if (not 1 <= len(names) <= 5 or len(rows) != len(names) or not all(rows)
             or not all(names) or len(set(names)) != len(names)):
         raise ValueError("对方英雄或战绩不完整")
+    titles = labels(rows)
+    # A one-player custom opponent roster has no peer to compare against, but
+    # F7 still needs a deterministic, valid /all line.  Treat that sole
+    # visible opponent as the top entry for the purpose of the public report.
+    if len(rows) == 1 and rows[0] is not None:
+        titles = [_TITLES[0]]
     ranked = {icon: f"{name} | {_stats_text(row)}"
-              for icon, name, row in zip(labels(rows), names, rows, strict=True)}
+              for icon, name, row in zip(titles, names, rows, strict=True)}
     return "\n".join(f"{title} {ranked[icon]}"
                      for icon, title in list(_MATCH_TITLES.items())[:len(names)])
 
