@@ -342,6 +342,75 @@ def _opponent_roster(data, state):
     return tuple(seats)
 
 
+def _visible_roster_rows(data):
+    """Return the two live team lists when the client supplied them.
+
+    An absent list is common for a short GameStart/Reconnect transition.  A
+    present list with hidden or contradictory rows is different and must not
+    be treated as a transient omission, because reusing that snapshot could
+    publish a player who is no longer verified in the current game.
+    """
+    teams = (data.get("teamOne"), data.get("teamTwo")) if isinstance(data, dict) else (None, None)
+    missing = [team is None or team == [] for team in teams]
+    if all(missing):
+        return None
+    if any(missing):
+        return ()
+    if not all(isinstance(team, list) and all(isinstance(row, dict) for row in team)
+               for team in teams):
+        return ()
+    rows = [row for team in teams for row in team]
+    if any(not _match_visible(row) for row in rows):
+        return ()
+    return tuple(rows)
+
+
+def _same_roster_snapshot(previous: GameState, data) -> bool:
+    """Whether explicit live rows still identify the previously confirmed game."""
+    rows = _visible_roster_rows(data)
+    if rows is None:
+        return True
+    if not rows or not (previous.match_seats or previous.opponent_seats):
+        return False
+    old = (*previous.match_seats, *previous.opponent_seats)
+    if len(rows) != len(old):
+        return False
+    current = [_match_seat(row, i) for i, row in enumerate(rows)]
+    if any(not (seat.puuid or seat.summoner_id) for seat in current):
+        return False
+    for seat in current:
+        matches = [prior for prior in old if _same_player(prior, seat)]
+        if len(matches) != 1 or _conflict(matches[0], seat):
+            return False
+    return True
+
+
+def _can_retain_live_roster(previous: GameState, state: GameState, data) -> bool:
+    """Keep a confirmed roster only for an unchanged, temporarily incomplete game."""
+    if not (previous.in_game and state.in_game
+            and previous.phase in IN_GAME_PHASES and state.phase in IN_GAME_PHASES
+            and previous.game_root == state.game_root
+            and previous.game_id and previous.game_id == state.game_id
+            and previous.queue_id == state.queue_id
+            and previous.custom_game == state.custom_game
+            and (previous.match_seats or previous.opponent_seats)):
+        return False
+    # A visible privacy change is an explicit revocation, not a missing field.
+    # Never carry an old identity through it, even if the team arrays happen
+    # to remain unchanged for this poll.
+    for key in ("localPlayer", "playerChampionSelections"):
+        value = data.get(key) if isinstance(data, dict) else None
+        if isinstance(value, dict) and not _match_visible(value):
+            return False
+        if isinstance(value, list) and any(isinstance(row, dict) and not _match_visible(row)
+                                           for row in value):
+            return False
+    # Explicit privacy or malformed rows invalidate the old proof.  Empty or
+    # missing team fields are the client transition we are allowed to bridge.
+    rows = _visible_roster_rows(data)
+    return rows is None or _same_roster_snapshot(previous, data)
+
+
 def _live_hero(heroes: dict) -> str | None:
     """Resolve the current player's champion without storing any player data."""
     with requests.Session() as session, warnings.catch_warnings():
@@ -1179,6 +1248,15 @@ class GameClient:
         self._connection = None
         self._profile_scope = None
         previous = self._last
+        # Keep a verified in-game snapshot while the game process itself is
+        # still present.  The next successful poll is allowed to reattach it
+        # to the same game ID.  If the process is gone or cannot be checked,
+        # use the stricter clearing path below.
+        if previous.in_game and previous.game_id and _game_process_running() is True \
+                and (previous.match_seats or previous.opponent_seats):
+            self._last = replace(previous, connected=False,
+                                 error="客户端连接中断；保留局内阵容，等待重连")
+            return self._last
         if previous.match_seats or previous.opponent_seats:
             self._last = replace(previous, match_seats=(), opponent_seats=())
         # A lost LCU connection is not evidence that the match has ended.
@@ -1232,8 +1310,18 @@ class GameClient:
             if queue_id is None:
                 queue_id = _queue_id(game_data.get("queueId"))
             game_id = _match_id(game_data)
+            previous = self._last
+            # GameStart/Reconnect may omit both queue fields for a short
+            # transition. Keep the already-bound queue only for this game ID.
+            # An explicit unsupported queue remains authoritative.
+            queue_missing = (queue_id is None
+                             and (not isinstance(queue, dict) or queue.get("id") is None)
+                             and game_data.get("queueId") is None)
+            if (queue_missing and game_id and previous.game_id == game_id
+                    and previous.in_game and previous.queue_id is not None):
+                queue_id = previous.queue_id
             custom_game = phase in IN_GAME_PHASES and _custom_match(
-                session, game_data, queue_id, self._last, self._connection.root)
+                session, game_data, queue_id, previous, self._connection.root)
             if custom_game:
                 queue_id = 3270
             entering_selection = phase == "ChampSelect" and self._last.phase != "ChampSelect"
@@ -1243,6 +1331,9 @@ class GameClient:
             if not game_id and phase in {"ChampSelect", *IN_GAME_PHASES}:
                 game_id = self._last.game_id if self._last.phase in {"ChampSelect", *IN_GAME_PHASES} else ""
                 game_id = game_id or f"local-{self._generation}"
+            if (queue_missing and game_id and previous.game_id == game_id
+                    and previous.in_game and previous.queue_id is not None):
+                queue_id = previous.queue_id
             same_match = (game_id == self._last.game_id and bool(game_id)) or (
                 phase in IN_GAME_PHASES and self._last.phase == "ChampSelect"
                 and self._last.game_id.startswith("local-"))
@@ -1381,6 +1472,15 @@ class GameClient:
                     result.match_seats = self._profile_roster(session, game_data, result)
                 if not session.get("isSpectating"):
                     result.opponent_seats = _opponent_roster(game_data, result)
+                # Keep a previously confirmed same-game roster through a
+                # short client field delay.  This is deliberately after all
+                # current-data resolvers, so fresh complete data always wins.
+                if (not result.match_seats or not result.opponent_seats) and _can_retain_live_roster(
+                        self._last, result, game_data):
+                    if not result.match_seats:
+                        result.match_seats = self._last.match_seats
+                    if not result.opponent_seats:
+                        result.opponent_seats = self._last.opponent_seats
             self._last = result
             self._game_missing_since = None
             return result
