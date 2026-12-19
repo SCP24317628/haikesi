@@ -87,7 +87,7 @@ def test_fresh_download_asks_before_exit_and_reject_keeps_no_path(checker):
     assert not checker.controller.view.quit_app.called
     auto.ProgramUpdate._confirm_install.assert_called_once_with(NEW)
     assert str(checker.controller.directory) not in checker.view.program_status.setText.call_args.args
-    assert "稍后" in checker.view.program_status.setText.call_args.args[0]
+    assert "帮助与更新" in checker.view.program_status.setText.call_args.args[0]
 
 
 def test_fresh_download_confirmation_sets_handoff_and_quits(checker):

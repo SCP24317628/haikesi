@@ -371,6 +371,10 @@ class MaintenanceDialog(QDialog):
         self._highlights()
         self._support()
         self._busy(False)
+        if self.program and (self.program.pending or self.program.staged):
+            number = self.program.pending[1].number if self.program.pending else ""
+            self._message(f"新版 {number} 已就绪，可直接点击“立即更新”。")
+            self.action.setText("立即更新")
 
     def _page(self, name):
         page = QWidget()
@@ -593,7 +597,7 @@ class MaintenanceDialog(QDialog):
                 else:
                     self._record("found")
                     self._manual = not self.program and updater.integrity() == 0x3000
-                    next_step = ("下载完成后，下次启动助手时自动安装。" if self.program else
+                    next_step = ("下载完成后可在这里直接更新。" if self.program else
                                  "下载后可打开文件夹，手动运行安装包。" if self._manual else "下载后会再次请你确认安装。")
                     self._message(f"发现新版 v{value.number}   ·   {value.size / 1024**2:.1f} MB。{next_step}")
                     self.action.setText("确认下载")
@@ -601,11 +605,14 @@ class MaintenanceDialog(QDialog):
             elif task == "download":
                 with self._handoff:
                     self._installer, self._pending_download = self._pending_download, None
+                downloaded = self._installer
                 self._record("verified")
                 if self.program:
                     self._installer = None
-                    self.program.stage(self._release.number)
-                    self._reset("新版已就绪，下次启动助手时自动安装。")
+                    self.program.stage(self._release.number, pending=(downloaded, self._release))
+                    self._pending_download = None
+                    self._reset(f"新版 {self._release.number} 已就绪，可直接点击“立即更新”。")
+                    self.action.setText("立即更新")
                     return
                 if self._manual:
                     self._message("安装包已验证。确认后将退出助手并打开文件夹，请双击 Haikesi-Setup.exe 安装。")
@@ -650,8 +657,18 @@ class MaintenanceDialog(QDialog):
 
     def check_update(self):
         if self.program and (self.program.active or self.program.staged):
-            self._message("新版已就绪，下次启动助手时自动安装。" if self.program.staged or self.program.ready
-                          else "正在后台检查或预下载新版，可以继续使用助手。")
+            if self.program.staged or self.program.pending:
+                number = (self.program.pending[1].number if self.program.pending else "")
+                if self.program.pending and self.program.install_pending():
+                    self._record("schedule")
+                    self.accept()
+                    self.on_quit()
+                else:
+                    self._message(f"新版 {number} 已就绪，点击“立即更新”即可自动完成安装。")
+                    self.action.setText("立即更新")
+                    self._busy(False)
+            else:
+                self._message("正在后台检查或预下载新版，可以继续使用助手。")
             return
         if self._task or self.offline:
             return
@@ -679,6 +696,13 @@ class MaintenanceDialog(QDialog):
             self._installer = None  # The helper takes ownership after confirmation.
             self.accept()
             self.on_quit()
+        elif self.program and (self.program.staged or self.program.pending):
+            if self.program.install_pending():
+                self._record("schedule")
+                self.accept()
+                self.on_quit()
+            else:
+                self._message("当前正在游戏，已保留更新。结束对局后再点击“立即更新”。")
         elif self._release:
             release, jobs = self._release, self._jobs
             self._record("download")

@@ -710,21 +710,29 @@ def run_ui(directory):
             assert str(directory) not in d.status.text()
         d.close()
         assert not up.discard_download.called
-    # Installed users with automatic updates enabled only stage a manual download.
+    # Installed users can update directly from the in-app maintenance dialog.
     quit_cb.reset_mock()
     parent.options = {"auto_program_update": True}
-    parent.controller.program_update = Mock(active=False, staged=False)
+    program = Mock(active=False, staged=False, pending=None)
+    def stage(number, *, pending=None, **_):
+        program.staged = True
+        program.pending = pending
+    program.stage.side_effect = stage
+    program.install_pending.side_effect = lambda: True
+    parent.controller.program_update = program
     d = dialog(False)
     up.check_latest = Mock(return_value=RELEASE)
     up.download = Mock(return_value=file)
     d.action.click()
     wait_for(lambda: d.action.text() == "确认下载")
-    assert "下次启动" in d.status.text()
+    assert "直接更新" in d.status.text()
     d.action.click()
     wait_for(lambda: not d._task)
-    assert d.isVisible() and "下次启动" in d.status.text()
-    parent.controller.program_update.stage.assert_called_once_with(RELEASE.number)
-    quit_cb.assert_not_called()
+    assert d.action.text() == "立即更新"
+    parent.controller.program_update.stage.assert_called_once()
+    d.action.click()
+    wait_for(lambda: quit_cb.called)
+    program.install_pending.assert_called_once()
     d.close()
     up.discard_download.assert_not_called()
     parent.close()

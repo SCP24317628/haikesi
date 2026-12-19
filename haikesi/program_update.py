@@ -36,6 +36,7 @@ class ProgramUpdate:
         self.timer.setInterval(250)
         self.timer.timeout.connect(self.poll)
         self.ready = self.handoff = None
+        self.pending = None
         self.active = self.staged = self.slow = False
         self.started = None
         self.progress = ""
@@ -95,11 +96,27 @@ class ProgramUpdate:
         self.active = False
         self.ready = None
 
-    def stage(self, number, *, deferred=False):
+    def stage(self, number, *, deferred=False, pending=None):
+        if pending is not None:
+            self.pending = pending
+        elif self.ready is not None:
+            self.pending = self.ready
         self.staged = True
         self.stop()
         updater.append_log(self.controller.directory, "deferred" if deferred else "staged", number)
-        self._show("新版已保留，稍后可在助手内继续安装")
+        self._show(f"新版 {number} 已就绪，可在帮助与更新中立即更新")
+
+    def install_pending(self):
+        """Hand the retained update to the normal exit-and-install path."""
+        if not self.pending or updater._game_running():
+            return False
+        path, release = self.pending
+        self.handoff = (path, release, self.view.isMinimized() or not self.view.isVisible())
+        self._show("正在更新…")
+        self.pending = None
+        self.stop()
+        self.view.quit_app()
+        return True
 
     def _confirm_install(self, release):
         """Ask visibly from the Qt thread and never expose the cached path."""
@@ -115,10 +132,10 @@ class ProgramUpdate:
         box.setWindowTitle("海克斯助手 · 发现新版本")
         box.setText(f"发现海克斯助手新版 {release.number}")
         box.setInformativeText(
-            "现在安装会自动重启助手，设置、缓存和收藏都会保留。\n"
+            "立即更新会自动完成安装，设置、缓存和收藏都会保留。\n"
             "如果正在游戏，请选择下次安装。")
-        install = box.addButton("立即安装", QMessageBox.ButtonRole.AcceptRole)
-        box.addButton("下次安装", QMessageBox.ButtonRole.RejectRole)
+        install = box.addButton("立即更新", QMessageBox.ButtonRole.AcceptRole)
+        box.addButton("下次更新", QMessageBox.ButtonRole.RejectRole)
         install.setDefault(True)
         box.exec()
         return box.clickedButton() is install
@@ -155,20 +172,21 @@ class ProgramUpdate:
         # to quit in the middle of a game.  The verified file is retained and
         # will be offered again on the next launch.
         if updater._game_running():
-            self.stage(self.ready[1].number, deferred=True)
+            self.stage(self.ready[1].number, deferred=True, pending=self.ready)
             return
         # Other assistant dialogs should finish before opening the update
         # choice. Keep the verified download pending instead of discarding it.
         if QApplication.activeModalWidget() or QApplication.activePopupWidget():
             return
         path, release = self.ready
-        self._show(f"发现新版 {release.number}，请选择立即安装或下次安装")
+        self._show(f"发现新版 {release.number}，请选择立即更新或下次更新")
         if not self._confirm_install(release):
             self.ready = None
             self.staged = True
             self.stop()
             updater.append_log(self.controller.directory, "declined", release.number)
-            self._show("新版已保留，稍后可在助手内继续安装")
+            self.pending = (path, release)
+            self._show(f"新版 {release.number} 已就绪，可在帮助与更新中立即更新")
             return
         self.handoff = (path, release, self.view.isMinimized() or not self.view.isVisible())
         self._show("正在重启助手安装…")
