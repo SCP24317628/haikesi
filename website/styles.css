@@ -48,6 +48,19 @@ h2 { color: var(--gold); line-height: 1.25; margin: 0 0 10px; }
 .glass-card, .download-card { background: linear-gradient(145deg, rgba(18, 56, 76, .78), rgba(8, 28, 42, .72)); border: 1px solid var(--line); border-radius: 14px; padding: 25px; box-shadow: inset 0 1px rgba(255,255,255,.04), 0 14px 38px rgba(0, 0, 0, .14); }
 .glass-card p, .download-card p, li { color: var(--muted); }
 .feature-index { display: block; color: var(--cyan); font-size: 12px; letter-spacing: .14em; margin-bottom: 22px; }
+.highlight-card { min-height: 190px; }
+.highlight-card p { margin-bottom: 0; }
+.screenshot-section { padding-bottom: 80px; }
+.section-heading { max-width: 700px; margin-bottom: 24px; }
+.section-heading h2 { font-size: clamp(28px, 4vw, 42px); margin-bottom: 10px; }
+.screenshot-showcase { display: grid; grid-template-columns: 1.26fr .74fr; gap: 18px; align-items: start; }
+.screenshot-stack { display: grid; gap: 18px; }
+.screenshot-card { margin: 0; padding: 10px; background: linear-gradient(145deg, rgba(18, 56, 76, .78), rgba(8, 28, 42, .72)); border: 1px solid var(--line); border-radius: 14px; box-shadow: inset 0 1px rgba(255,255,255,.04), 0 14px 38px rgba(0, 0, 0, .14); }
+.screenshot-card img { display: block; width: 100%; aspect-ratio: 16 / 9; object-fit: cover; border-radius: 9px; border: 1px solid rgba(118, 210, 239, .18); background: #061521; }
+.screenshot-feature img { aspect-ratio: 2.48 / 1; }
+.screenshot-stack .screenshot-card:first-child img { aspect-ratio: 1.39 / 1; object-fit: cover; }
+.screenshot-stack .screenshot-card:last-child img { aspect-ratio: 1.78 / 1; }
+.screenshot-card figcaption { color: var(--muted); font-size: 14px; padding: 10px 4px 2px; }
 .page-main { padding: 70px 0 90px; }
 .page-heading { max-width: 760px; padding-bottom: 45px; }
 .page-heading h1 { font-size: clamp(38px, 5vw, 62px); }
@@ -85,7 +98,7 @@ footer { border-top: 1px solid var(--line); padding: 27px 0; color: #7f9fac; fon
   .hero { min-height: 0; padding: 58px 0 52px; grid-template-columns: 1fr; }
   .hero-art { min-height: 250px; }
   .crystal { width: 220px; font-size: 70px; }
-  .feature-grid, .help-grid, .download-layout { grid-template-columns: 1fr; }
+  .feature-grid, .help-grid, .download-layout, .screenshot-showcase { grid-template-columns: 1fr; }
   .page-main { padding-top: 52px; }
   .footer-row { flex-direction: column; }
 }
