@@ -72,6 +72,12 @@ if __name__ == "__main__":
         assert (view.width(), view.height()) == (900, 650)
         assert view.windowTitle() == app.applicationDisplayName()
         assert view.lobby.isVisible() and not view.squad.isVisible()
+        assert view.program_update_button.isHidden()
+        view.show_program_update("4.3.8")
+        assert view.program_update_button.isVisible()
+        assert view.program_update_button.text() == "立即更新  v4.3.8"
+        view.hide_program_update()
+        assert view.program_update_button.isHidden()
         assert view.tabs.controls[view.tabs.tabText(0)].isChecked()
         banner = view.lobby.findChild(CrystalBanner).grab().toImage()
         assert banner.pixelColor(banner.width() // 3, banner.height() // 7).lightness() < 105

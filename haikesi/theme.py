@@ -49,6 +49,10 @@ QPushButton#nav { border:none; border-left:3px solid transparent; border-radius:
 QPushButton#nav:hover, QPushButton#nav:focus { background:#102c3b; color:#fae4b0; }
 QPushButton#nav:checked { background:qlineargradient(x1:0,y1:0,x2:1,y2:0,stop:0 #1b4659,stop:1 #0c2434);
     border-left:3px solid #e6ba6f; color:#f6d897; font-weight:600; }
+QPushButton#updateBadge { background:qlineargradient(x1:0,y1:0,x2:1,y2:1,stop:0 #f5d998,stop:.52 #d9a95c,stop:1 #a9783f);
+    border:1px solid #ffe7ad; border-radius:5px; color:#081d28; padding:5px 8px; font-size:12px; font-weight:700; }
+QPushButton#updateBadge:hover, QPushButton#updateBadge:focus { background:#ffe7ad; border-color:#ffffff; color:#071522; }
+QPushButton#updateBadge:pressed { background:#bd8c4c; border-color:#f4ca7b; }
 QProgressBar { background:#163647; border:none; border-radius:2px; }
 QProgressBar::chunk { background:#53dce9; border-radius:2px; }
 QLabel#download { color:#9bbac7; font-size:12px; }

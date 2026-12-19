@@ -469,6 +469,7 @@ class MainWindow(QMainWindow):
     hero_changed = Signal(object)
     pause_requested = Signal()
     update_requested = Signal()
+    program_update_requested = Signal()
     settings_changed = Signal()
     manual_mode_changed = Signal(bool)
     closing = Signal()
@@ -519,6 +520,11 @@ class MainWindow(QMainWindow):
         self.program_status.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.program_status.hide()
         side.addWidget(self.program_status)
+        self.program_update_button = button("", self.program_update_requested.emit, "updateBadge", "help", 18)
+        self.program_update_button.setFixedHeight(34)
+        self.program_update_button.setToolTip("新版已下载并校验，点击后立即更新助手")
+        self.program_update_button.hide()
+        side.addWidget(self.program_update_button)
         self.maintenance = button("  帮助与助手更新", None, "nav", "help", 23)
         self.maintenance.setToolTip("查看使用说明、解决常见问题或更新助手")
         settings_btn = button("  设置", self.show_settings,"nav","gear",23)
@@ -727,6 +733,15 @@ class MainWindow(QMainWindow):
             if percent_done is not None:
                 self.progress_bar.setValue(percent_done)
         self.progress_bar.setVisible(busy)
+
+    def show_program_update(self, number):
+        """Show a compact, high-visibility action after a setup is verified."""
+        self.program_update_button.setText(f"立即更新  v{number}")
+        self.program_update_button.setToolTip(f"新版 v{number} 已下载并校验，点击后立即更新助手")
+        self.program_update_button.show()
+
+    def hide_program_update(self):
+        self.program_update_button.hide()
 
     def set_hero(self, hero_id):
         self.hero_id = hero_id

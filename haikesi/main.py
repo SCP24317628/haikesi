@@ -642,6 +642,7 @@ def main(argv=None) -> int:
         program = None
         if not args.offline and updater.installed_dir():
             program = controller.program_update = ProgramUpdate(controller)
+            view.program_update_requested.connect(program.install_pending)
             app.aboutToQuit.connect(program.stop)
             program.start()
         result = app.exec()

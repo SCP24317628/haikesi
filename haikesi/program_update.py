@@ -90,6 +90,16 @@ class ProgramUpdate:
         self.view.program_status.setText(text)
         self.view.program_status.setVisible(bool(text))
 
+    def _show_action(self, number):
+        show = getattr(self.view, "show_program_update", None)
+        if callable(show):
+            show(number)
+
+    def _hide_action(self):
+        hide = getattr(self.view, "hide_program_update", None)
+        if callable(hide):
+            hide()
+
     def stop(self):
         self.timer.stop()
         self.cancel.set()
@@ -105,6 +115,7 @@ class ProgramUpdate:
         self.stop()
         updater.append_log(self.controller.directory, "deferred" if deferred else "staged", number)
         self._show(f"新版 {number} 已就绪，可在帮助与更新中立即更新")
+        self._show_action(number)
 
     def install_pending(self):
         """Hand the retained update to the normal exit-and-install path."""
@@ -112,6 +123,7 @@ class ProgramUpdate:
             return False
         path, release = self.pending
         self.handoff = (path, release, self.view.isMinimized() or not self.view.isVisible())
+        self._hide_action()
         self._show("正在更新…")
         self.pending = None
         self.stop()
@@ -187,6 +199,7 @@ class ProgramUpdate:
             updater.append_log(self.controller.directory, "declined", release.number)
             self.pending = (path, release)
             self._show(f"新版 {release.number} 已就绪，可在帮助与更新中立即更新")
+            self._show_action(release.number)
             return
         self.handoff = (path, release, self.view.isMinimized() or not self.view.isVisible())
         self._show("正在重启助手安装…")
