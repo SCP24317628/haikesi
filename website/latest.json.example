@@ -1,9 +1,10 @@
 {
   "schema": 1,
-  "version": "4.3.11",
+  "version": "4.3.12",
   "filename": "Haikesi-Setup.exe",
   "size": 0,
   "sha256": "replace-with-release-sha256",
-  "download": "https://download.example.com/haikesi/v4.3.11/Haikesi-Setup.exe",
-  "release": "https://github.com/SCP24317628/haikesi/releases/tag/v4.3.11"
+  "download": "https://github.com/SCP24317628/haikesi/releases/latest/download/Haikesi-Setup.exe",
+  "release": "https://github.com/SCP24317628/haikesi/releases/tag/v4.3.12"
 }
+

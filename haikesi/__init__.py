@@ -1,4 +1,4 @@
-__version__ = "4.3.11"
+__version__ = "4.3.12"
 APP_TITLE = "海克斯助手 · 纯净版"
 
 
@@ -21,3 +21,4 @@ def windows_version(release: str) -> tuple[int, int, int, int]:
             raise ValueError("No Windows version available below 0.0.0")
         major, minor, patch = previous >> 32, previous >> 16 & 65535, previous & 65535
     return major, minor, patch, rc
+

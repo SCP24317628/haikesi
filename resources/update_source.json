@@ -1,7 +1,7 @@
 {
   "schema": 1,
-  "enabled": true,
-  "asset_url_template": "https://haikesi-release-1566466014.cos.ap-guangzhou.myqcloud.com/haikesi/v{version}/Haikesi-Setup.exe",
-  "manifest_url": "https://haikesi-release-1566466014.cos.ap-guangzhou.myqcloud.com/haikesi/latest.json",
-  "provider": "腾讯云 COS 直连（GitHub 回退）"
+  "enabled": false,
+  "asset_url_template": "",
+  "manifest_url": "",
+  "provider": "GitHub Releases"
 }

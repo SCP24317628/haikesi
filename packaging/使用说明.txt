@@ -1,4 +1,4 @@
-海克斯助手 · 纯净版 4.3.11　|　Windows x64
+海克斯助手 · 纯净版 4.3.12　|　Windows x64
 
 运行 Haikesi-Setup.exe 安装。升级前请退出旧版助手，选择原安装目录，设置和收藏会保留。
 如果之前使用绿色版，请另选新目录安装。
@@ -43,3 +43,4 @@ AramHex 国服常规 16.24 · 第 27 期 · 截至 2026-12-13 · 小样本少于
 https://aramkit.cn/zh-CN/augment-rarity
 https://aramkit.cn/zh-CN/champions/kaisa
 其他数据与组件的来源、许可见 _internal/THIRD_PARTY.md。
+

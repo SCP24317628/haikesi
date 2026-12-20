@@ -141,25 +141,13 @@ def _source_config():
 
 
 def mirror_url(number):
-    """Return the configured mirror URL, or an empty string when disabled."""
-    try:
-        version(number)
-    except UpdateError:
-        return ""
-    config = _source_config()
-    template = config.get("template")
-    if not template:
-        return ""
-    return template.replace("{version}", number)
+    """COS mirrors are permanently disabled. Releases come from GitHub."""
+    return ""
 
 
 def mirror_manifest_url():
-    """Return the fixed, packaged COS manifest URL when configured."""
-    config = _source_config()
-    value = config.get("manifest")
-    if not value:
-        return ""
-    return value
+    """COS manifests are permanently disabled."""
+    return ""
 
 
 @dataclass(frozen=True)
@@ -180,8 +168,8 @@ class Release:
 
     @property
     def download_url(self):
-        """Use the configured domestic mirror when enabled, otherwise GitHub."""
-        return mirror_url(self.number) or self.url
+        """Download the verified installer from GitHub Releases."""
+        return self.url
 
 
 def parse_release(data):
@@ -211,7 +199,7 @@ def parse_release(data):
 
 
 def parse_mirror_manifest(data):
-    """Validate the small manifest served from the packaged COS mirror."""
+    """Retained for legacy manifest validation only. New builds never call it."""
     if not isinstance(data, dict) or data.get("schema") != 1:
         raise UpdateError("镜像版本信息格式异常。")
     number = data.get("version")
@@ -281,18 +269,7 @@ def check_latest(cancel=None):
                 raise UpdateError("发布信息过大或读取超时。")
         return json.loads(raw)
 
-    # The COS manifest is small and domestic. It avoids GitHub API rate limits
-    # during the normal startup check. The GitHub endpoint remains a fallback
-    # for an unavailable or stale mirror configuration.
-    mirror = mirror_manifest_url()
-    if mirror:
-        try:
-            release = parse_mirror_manifest(read_json(mirror))
-            if release.newer:
-                return release
-            return release
-        except (ValueError, OSError, RecursionError, UpdateError, requests.RequestException):
-            pass
+    # GitHub Releases is the only metadata and installer source.
     try:
         return parse_release(read_json(API))
     except (ValueError, OSError, RecursionError, UpdateError, requests.RequestException) as exc:
