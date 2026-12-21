@@ -25,7 +25,11 @@ from pathlib import Path
 from typing import Callable
 
 SOURCE = "腾讯101"
-UPDATE_BUDGET = 14.0  # The GUI watchdog adds at most one second, keeping the wait within 15 s.
+# Internal performance target only. It is not shown to users and never cancels
+# a slow connection, which must finish and publish each verified hero snapshot.
+UPDATE_BUDGET = 15.0
+UPDATE_WORKERS = 8
+UPDATE_REQUEST_INTERVAL = .07
 GTIMG = "https://game.gtimg.cn/images/lol/act/img"
 ODP = "https://mlol.qt.qq.com/go/battle_info/odp_proxy"
 REFERER = "https://101.qq.com/"
@@ -154,16 +158,18 @@ class _Redirect(urllib.request.HTTPRedirectHandler):
 
 
 class TencentClient:
-    """At most four concurrent fetches, with one start-rate limit including redirects."""
-    def __init__(self, *, interval=1.01, timeout=15, retries=1):
+    """Bound concurrent fetches with one start-rate limit including redirects."""
+    def __init__(self, *, interval=1.01, timeout=15, retries=1, concurrency=4):
         if not math.isfinite(interval) or interval < 0 or not math.isfinite(timeout) or timeout <= 0:
             raise ValueError("无效的请求间隔或超时")
         if type(retries) is not int or retries < 0:
             raise ValueError("无效的重试次数")
+        if type(concurrency) is not int or concurrency < 1 or concurrency > 16:
+            raise ValueError("无效的并发请求数")
         self._interval = interval
         self._timeout = timeout
         self._retries = retries
-        self._slots = threading.BoundedSemaphore(4)
+        self._slots = threading.BoundedSemaphore(concurrency)
         self._lock = threading.Lock()
         self._last_request = -math.inf
         # urllib follows redirects synchronously in the requesting thread.
@@ -197,7 +203,7 @@ class TencentClient:
     @staticmethod
     def _read(response, cancel, max_bytes):
         done = threading.Event()
-        # Check the deadline after each socket read, even on a slow drip feed.
+        # Keep cancellation responsive even while a socket read is in progress.
         read = getattr(response, "read1", response.read)
 
         def stop_response():
@@ -568,18 +574,16 @@ class _UpdateTimeout(Exception):
 
 
 class _Downloads:
-    """Bound network waits, including DNS. Only the caller may publish data."""
+    """Bound network concurrency. The reminder deadline never cancels work."""
     def __init__(self, cancel, deadline):
         self.cancel = cancel
         self.deadline = deadline
-        self.workers = 4 if deadline is not None else 1
+        self.workers = UPDATE_WORKERS if deadline is not None else 1
         self.pool = concurrent.futures.ThreadPoolExecutor(self.workers, thread_name_prefix="tencent-fetch")
 
     def check(self):
         if self.cancel.is_set():
             raise Cancelled()
-        if self.deadline is not None and time.monotonic() >= self.deadline:
-            raise _UpdateTimeout()
 
     def batch(self, entries, fetch):
         # Submit only the next few requests. The coordinator handles completion,
@@ -623,7 +627,8 @@ class DataStore:
         self._icon_manifests = {}
         self._supplement = None
         self.title_revision = 0
-        self.client = client if client is not None else TencentClient(interval=.11, timeout=4, retries=0)
+        self.client = client if client is not None else TencentClient(
+            interval=UPDATE_REQUEST_INTERVAL, timeout=6, retries=0, concurrency=UPDATE_WORKERS)
 
     @staticmethod
     def _key(key: str) -> str:
@@ -907,7 +912,12 @@ class DataStore:
 
     def update(self, cancel: threading.Event, progress: Callable | None = None, *, include_icons: bool = True,
                deadline: float | None = None, priority_hero: str | None = None) -> dict:
-        """Desktop runs have an absolute monotonic deadline. Snapshot builds refresh every resource."""
+        """Refresh every resource. ``deadline`` is retained as a soft UI reminder only.
+
+        The coordinator never aborts because the reminder elapsed. Each successful
+        response is checkpointed, so a genuine cancellation or shutdown can resume
+        without discarding completed heroes.
+        """
         if not self._update_lock.acquire(blocking=False):
             return {"complete": False, "cancelled": False, "busy": True, "updated": [], "errors": {}}
         downloads = _Downloads(cancel, deadline)

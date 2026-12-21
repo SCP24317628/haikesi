@@ -68,31 +68,25 @@ class TwoHeroes(FakeClient):
         return result
 
 
-def test_hero_timeout_preserves_checkpoint_and_late_response_cannot_overwrite(tmp_path):
+def test_slow_hero_request_continues_past_reminder_and_publishes_checkpoint(tmp_path):
     client = TwoHeroes()
     store = DataStore(tmp_path, tmp_path / "cache", client=client)
     client.slow = True
-    started = time.monotonic()
+    release_timer = threading.Timer(.6, client.release.set)
+    release_timer.start()
     try:
         result = refresh(store, .35, priority_hero="157")
-        assert time.monotonic() - started < 1.5
-        assert result["timed_out"] and not result["complete"] and not result["cancelled"]
-        assert result["hero_count"] == 1 and result["hero_total"] == 2
-        assert store.due() and (store.cache / "_update_pending.json").exists()
-        assert not (store.cache / "hero_17.json").exists()
-        assert (store.cache / "hero_157.json").exists()
-        client.slow = False
-        client.calls.clear()
-        result = refresh(store)
-        assert result["complete"] and result["hero_cached"] == 1
-        assert len(client.calls) == 2 and "championid=17" in client.calls[-1]
-        assert not store.due()
+        assert "timed_out" not in result and result["complete"] and not result["cancelled"]
+        assert result["hero_count"] == result["hero_total"] == 2
+        assert not store.due() and not (store.cache / "_update_pending.json").exists()
+        assert (store.cache / "hero_17.json").exists()
     finally:
+        release_timer.cancel()
         client.release.set()
 
 
 @pytest.mark.parametrize("blocked", ["first", "icon"])
-def test_no_late_publish_on_network_timeout(tmp_path, blocked):
+def test_slow_network_never_stops_with_timeout(tmp_path, blocked):
     release = threading.Event()
     returned = threading.Event()
     client = FakeClient()
@@ -104,13 +98,18 @@ def test_no_late_publish_on_network_timeout(tmp_path, blocked):
         return b"\x89PNG\r\n\x1a\nlate" if blocked == "icon" else FakeClient().json(*args, **kwargs)
 
     setattr(client, "fetch" if blocked == "icon" else "json", stall)
+    timer = threading.Timer(.25, release.set)
+    timer.start()
     try:
-        result = refresh(store, .25)
-        assert result["timed_out"] and not result["complete"] and store.due()
+        result = refresh(store, .01)
+        assert "timed_out" not in result and returned.is_set()
     finally:
+        timer.cancel()
         release.set()
-    assert returned.wait(1)
-    assert not (store.cache / ("icon_manifest.json" if blocked == "icon" else "augment_rank.json")).exists()
+    if blocked == "icon":
+        assert (store.cache / "icon_manifest.json").exists()
+    else:
+        assert (store.cache / "augment_rank.json").exists()
 
 
 def test_rate_limit_stops_downloads_without_success_or_auto_resume(tmp_path):
@@ -170,7 +169,7 @@ def test_empty_but_correctly_hashed_old_cache_is_refetched(tmp_path):
     assert fresh.hero_detail("157")["augments"]
 
 
-def test_ui_watchdog_releases_button_and_discards_a_late_completion():
+def test_ui_progress_reminder_does_not_cancel_a_running_update():
     assert 0 < UPDATE_BUDGET < 29
     c = harness()
     c.updating = True
@@ -179,11 +178,7 @@ def test_ui_watchdog_releases_button_and_discards_a_late_completion():
     previous = c.cancel_update
     with patch("haikesi.controller.win.find_game_window", return_value=None):
         Controller.tick(c)
-    assert previous.is_set() and not c.updating and not c.pending_update
-    assert c.view.update_status.call_args.args[0] == "error"
-    c.updating = True
-    c.view.update_status.reset_mock()
+    assert not previous.is_set() and c.updating and not c.pending_update
     Controller.on_updated(c, {"request": previous, "complete": True, "updated": ["heroes"]})
     Controller.on_progress(c, {"request": previous, "key": "hero_157", "status": "updated"})
-    assert c.updating
-    c.view.update_status.assert_not_called()
+    assert not c.updating

@@ -1432,11 +1432,6 @@ class Controller(QObject):
         self.show_status()
 
     def tick(self):
-        if self.updating and self.update_deadline and time.monotonic() >= self.update_deadline + 1:
-            # Keep the button usable even if a local filesystem operation stalls.
-            self.cancel_update.set()
-            self.cancel_update = threading.Event()
-            self.on_updated({"timed_out": True})
         hwnd = win.find_game_window()
         rect = win.client_rect(hwnd) if hwnd else None
         foreground = hwnd and win.is_foreground(hwnd)
@@ -1783,7 +1778,7 @@ class Controller(QObject):
         self.update_deadline = deadline = started + UPDATE_BUDGET
         self.cancel_update = request = threading.Event()
         priority = self.active_hero
-        self.view.update_status("checking", "正在检查腾讯 101 数据，最多等待 15 秒。")
+        self.view.update_status("checking", "正在检查腾讯 101 数据，完成后自动刷新。")
 
         def progress(event):
             self.events.progress.emit({**event, "request": request})
@@ -1843,11 +1838,7 @@ class Controller(QObject):
                 companion.reload()
             self.last_build_key = None
             self.build_retry_at = 0
-        if result.get("timed_out"):
-            count, total = result.get("hero_count", 0), result.get("hero_total", 0)
-            detail = f"已检查 {count}/{total} 位英雄，" if total else ""
-            self.view.update_status("error", f"更新超时。{detail}已保留可用数据，点击重试可继续。")
-        elif result.get("rate_limited"):
+        if result.get("rate_limited"):
             self.view.update_status("error", "数据服务繁忙，已保留进度，请稍后再试。")
         elif result.get("cancelled"):
             self.pending_update = True
